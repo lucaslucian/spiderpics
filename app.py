@@ -4,6 +4,7 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -19,7 +20,21 @@ ROOT=Path(__file__).resolve().parent
 STATE=Path(os.getenv("SPIDERPICS_STATE","/var/lib/spiderpics"))
 DB=STATE/"catalog.sqlite3"
 AUTH=STATE/"auth.json"
+def parse_bind_addresses(value):
+    """Accept only explicit private, loopback or shared-address IPv4 listeners."""
+    allowed=tuple(ipaddress.IPv4Network(n) for n in ("127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10"))
+    addresses=[]
+    for raw in value.split(","):
+        try: ip=ipaddress.IPv4Address(raw.strip())
+        except ipaddress.AddressValueError as e: raise ValueError("Informe endereços IPv4 privados separados por vírgula.") from e
+        if not any(ip in net for net in allowed):
+            raise ValueError("Somente endereços locais ou privados específicos são permitidos.")
+        if str(ip) not in addresses: addresses.append(str(ip))
+    if not addresses: raise ValueError("Informe pelo menos um endereço.")
+    return tuple(addresses)
+
 BIND=os.getenv("SPIDERPICS_BIND","127.0.0.1")
+BIND_IPS=parse_bind_addresses(BIND)
 PORT=int(os.getenv("SPIDERPICS_PORT","3006"))
 STOP=threading.Event()
 JOB_LOCK=threading.Lock()
@@ -175,7 +190,8 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError,ConnectionResetError): pass
     def valid_host(self):
         host=self.headers.get("Host","")
-        allowed={f"{BIND}:{PORT}",f"127.0.0.1:{PORT}",f"localhost:{PORT}"}
+        allowed={f"{address}:{PORT}" for address in BIND_IPS}
+        if "127.0.0.1" in BIND_IPS: allowed.add(f"localhost:{PORT}")
         return host in allowed
     def verify_request(self):
         if not self.valid_host(): self.response(400,{"error":"Host inválido"}); return False
@@ -274,6 +290,32 @@ def sqlite_error():
     import sqlite3
     return sqlite3.Error
 
+def serve_interfaces(addresses,port):
+    """Bind each address separately; unavailable interfaces never block healthy ones."""
+    listeners={}
+    reported={}
+    while True:
+        for address in addresses:
+            if address in listeners:
+                server,worker=listeners[address]
+                if worker.is_alive(): continue
+                server.server_close()
+                del listeners[address]
+            try:
+                server=ThreadingHTTPServer((address,port),Handler)
+            except OSError as exc:
+                message=str(exc)
+                if reported.get(address)!=message:
+                    print(f"Interface {address}:{port} indisponível; nova tentativa em 10s ({message}).",flush=True)
+                    reported[address]=message
+                continue
+            worker=threading.Thread(target=server.serve_forever,daemon=True)
+            worker.start()
+            listeners[address]=(server,worker)
+            reported.pop(address,None)
+            print(f"SpiderPics em http://{address}:{port}; operações manuais.",flush=True)
+        time.sleep(10)
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("command",nargs="?",default="serve",choices=["serve","init-auth","reset-auth"])
@@ -293,7 +335,6 @@ def main():
     STATE.mkdir(parents=True,exist_ok=True)
     if not AUTH.exists(): raise SystemExit("Configure a senha antes de iniciar.")
     core.initialize(DB)
-    print(f"SpiderPics em http://{BIND}:{PORT}; operações manuais.",flush=True)
-    ThreadingHTTPServer((BIND,PORT),Handler).serve_forever()
+    serve_interfaces(BIND_IPS,PORT)
 
 if __name__=="__main__": main()

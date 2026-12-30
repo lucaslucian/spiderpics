@@ -10,6 +10,19 @@ class Tests(unittest.TestCase):
         self.path=Path(self.tmp.name)/"db.sqlite"
         core.initialize(self.path)
     def tearDown(self): self.tmp.cleanup()
+    def test_multiple_bind_addresses(self):
+        self.assertEqual(app.parse_bind_addresses("127.0.0.1, 192.168.10.5,100.64.1.2,127.0.0.1"),
+                         ("127.0.0.1","192.168.10.5","100.64.1.2"))
+        for address in ("0.0.0.0","8.8.8.8","127.0.0.1,invalid"):
+            with self.assertRaises(ValueError): app.parse_bind_addresses(address)
+    def test_host_header_multiple_listeners(self):
+        handler=object.__new__(app.Handler)
+        with patch.object(app,"BIND_IPS",("127.0.0.1","192.168.1.10")),patch.object(app,"PORT",3006):
+            for host in ("127.0.0.1:3006","localhost:3006","192.168.1.10:3006"):
+                handler.headers={"Host":host}
+                self.assertTrue(handler.valid_host())
+            handler.headers={"Host":"untrusted.invalid:3006"}
+            self.assertFalse(handler.valid_host())
     def test_exact_host_and_https(self):
         self.assertIsNone(core.normalize_url("https://drive.google.com.evil.invalid/file/a"))
         self.assertIsNone(core.normalize_url("http://drive.google.com/file/d/x"))

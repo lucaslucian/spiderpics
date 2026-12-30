@@ -20,30 +20,52 @@ for f in index.html style.css app.js; do
     if ! cmp -s "static/$f" "/opt/spiderpics-app/static/$f"; then install -m 0644 "static/$f" "/opt/spiderpics-app/static/$f"; fi
 done
 
-if [ ! -f /etc/spiderpics.env ]; then
-    bind=127.0.0.1
-    if command -v tailscale >/dev/null 2>&1; then
-        tip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
-        if [[ "$tip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then bind="$tip"; fi
-    fi
-    port=3006
-    if [ -t 0 ]; then
-        read -r -p "IP de escuta [$bind]: " entered
+CONFIG=/etc/spiderpics.env
+bind=127.0.0.1
+port=3006
+if [ -f "$CONFIG" ]; then
+    bind=$(sed -n 's/^SPIDERPICS_BIND=//p' "$CONFIG" | head -n1)
+    port=$(sed -n 's/^SPIDERPICS_PORT=//p' "$CONFIG" | head -n1)
+    bind=${bind:-127.0.0.1}
+    port=${port:-3006}
+fi
+bind=${SPIDERPICS_BIND:-$bind}
+port=${SPIDERPICS_PORT:-$port}
+if [ ! -f "$CONFIG" ] && [ -t 0 ]; then
+    if [ -z "${SPIDERPICS_BIND:-}" ]; then
+        read -r -p "IPs de escuta, separados por vírgula [$bind]: " entered
         bind=${entered:-$bind}
+    fi
+    if [ -z "${SPIDERPICS_PORT:-}" ]; then
         read -r -p "Porta [$port]: " entered
         port=${entered:-$port}
     fi
-    python3 - "$bind" "$port" <<'PY'
-import ipaddress,sys
-ip=ipaddress.IPv4Address(sys.argv[1]); port=int(sys.argv[2])
-if ip != ipaddress.IPv4Address('127.0.0.1') and ip not in ipaddress.IPv4Network('100.64.0.0/10'):
-    raise SystemExit("Use localhost ou IP do Tailscale.")
-if not 1024 <= port <= 65535:
-    raise SystemExit("Porta inválida.")
-PY
-    printf 'SPIDERPICS_BIND=%s\nSPIDERPICS_PORT=%s\nSPIDERPICS_STATE=/var/lib/spiderpics\n' "$bind" "$port" > /etc/spiderpics.env
-    chmod 0644 /etc/spiderpics.env
 fi
+python3 - "$CONFIG" "$bind" "$port" <<'PY'
+import sys, pathlib, shutil, datetime
+from app import parse_bind_addresses
+path=pathlib.Path(sys.argv[1])
+addresses=",".join(parse_bind_addresses(sys.argv[2].strip('"')))
+port=int(sys.argv[3].strip('"'))
+if not 1024<=port<=65535: raise SystemExit("Porta inválida.")
+old=path.read_text() if path.exists() else ""
+values={"SPIDERPICS_BIND":addresses,"SPIDERPICS_PORT":str(port)}
+if not old: values["SPIDERPICS_STATE"]="/var/lib/spiderpics"
+lines=[]
+for line in old.splitlines():
+    key=line.split("=",1)[0]
+    if key in values: continue
+    lines.append(line)
+lines += [f"{k}={v}" for k,v in values.items()]
+new="\n".join(lines)+"\n"
+if new!=old:
+    if path.exists():
+        backup=path.with_name(path.name+".bak-"+datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(path,backup)
+        print("Backup:",backup)
+    path.write_text(new)
+    path.chmod(0o644)
+PY
 
 if [ ! -f /var/lib/spiderpics/auth.json ]; then
     runuser -u spiderpics -- env SPIDERPICS_STATE=/var/lib/spiderpics python3 /opt/spiderpics-app/app.py init-auth
@@ -51,7 +73,7 @@ fi
 cat > /etc/systemd/system/spiderpics.service <<'UNIT'
 [Unit]
 Description=SpiderPics manual media discovery
-After=network-online.target tailscaled.service searxng-guard.service
+After=network-online.target searxng-guard.service
 Wants=network-online.target
 
 [Service]
@@ -80,11 +102,15 @@ port=$(sed -n 's/^SPIDERPICS_PORT=//p' /etc/spiderpics.env)
 for i in $(seq 1 15); do
     if python3 - "$bind" "$port" <<'PY' 2>/dev/null
 import urllib.request,sys,json
-with urllib.request.urlopen('http://'+sys.argv[1]+':'+sys.argv[2]+'/healthz',timeout=2) as r:
-    if not json.load(r).get('manual_only'): raise SystemExit(1)
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+for address in sys.argv[1].split(','):
+    with opener.open('http://'+address+':'+sys.argv[2]+'/healthz',timeout=2) as r:
+        if not json.load(r).get('manual_only'): raise SystemExit(1)
 PY
     then
-        echo "SpiderPics: http://$bind:$port"
+        printf "SpiderPics disponível em:\n"
+        IFS=, read -ra addresses <<< "$bind"
+        for address in "${addresses[@]}"; do echo "http://$address:$port"; done
         echo "Operação manual. Nenhuma busca foi iniciada."
         exit 0
     fi

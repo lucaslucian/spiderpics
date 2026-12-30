@@ -12,7 +12,7 @@ cd /opt/spiderpics
 sudo bash install.sh
 ```
 
-O instalador sugere o IP do Tailscale (ou localhost, se indisponível), porta **3006**, e solicita a senha de administração. O serviço inicia após o boot, mas **nenhuma busca ou validação inicia automaticamente**. Acesse o endereço exibido pelo instalador.
+O instalador solicita os endereços IPv4 privados de escuta (separados por vírgula), a porta **3006** e a senha de administração. É possível informar os endereços pela variável `SPIDERPICS_BIND` durante a instalação; os valores ficam apenas no servidor. O serviço inicia após o boot, mas **nenhuma busca ou validação inicia automaticamente**. Acesse o endereço exibido pelo instalador.
 
 ## Usar
 
