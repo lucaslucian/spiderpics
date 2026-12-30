@@ -18,7 +18,8 @@ O instalador solicita os endereços IPv4 privados de escuta (separados por vírg
 
 - **Visão geral → Iniciar / continuar**: começa uma rodada manual de descoberta, domínio por domínio, via Guard.
 - **Atividade recente**: últimas 20 ações, atualizadas a cada 3 segundos na visão geral.
-- **Pausar**: encerra após a consulta corrente; a posição fica persistida.
+- **Pausar**: encerra após a consulta ou tratamento corrente; a posição fica persistida. Uma reinicialização não inicia buscas nem tratamento automaticamente. Use Iniciar / continuar para retomar.
+- **Últimas buscas**: coleta todas as páginas da rodada até o limite configurado (0 = todas, padrão) ou até o número configurado de respostas vazias ou repetidas consecutivas. Cada página tem seus metadados gravados no SQLite junto com o avanço de posição, antes de qualquer classificação. Somente depois da coleta completa começa o tratamento local. Páginas já gravadas não são consultadas novamente na retomada. A atualização do catálogo e a marcação da página como tratada também são atômicas. O conteúdo temporário das páginas é removido após o tratamento; as últimas 10 rodadas concluídas mantêm contagens e histórico, além da rodada pendente. Alterações de configuração valem para a próxima rodada nova; redefinir a posição descarta explicitamente a rodada pendente.
 - **Configurações**: intervalo de 90 s (mínimo), páginas por domínio, domínios habilitados, idioma, janela opcional (padrão nenhuma), termos complementares, porta local do Guard, timeouts e prazos mínimos de reverificação manual.
 - **Revisar**: resultados com indicação explícita de publicação em metadados; aprovação exige autorização.
 - **Catálogo → Adicionar link**: inclua um endereço HTTPS de provedor suportado que você tenha direito de catalogar. Links MEGA exigem chave completa fornecida.

@@ -27,7 +27,7 @@ PROVIDERS = {
 SEARCH_DOMAINS = [h for hs in PROVIDERS.values() for h in hs if not h.startswith("www.")]
 HOSTS = {h: p for p, hs in PROVIDERS.items() for h in hs}
 DEFAULTS = {
-    "interval": 90, "timeout": 35, "pages": 10, "empty_pages": 2,
+    "interval": 90, "timeout": 35, "pages": 0, "empty_pages": 2,
     "language": "all", "time_range": "", "guard_port": 8890,
     "domains": SEARCH_DOMAINS.copy(), "terms": "",
     "validation_timeout": 20, "recheck_days": 7, "retry_hours": 24,
@@ -43,20 +43,28 @@ def db_open(path):
     db=sqlite3.connect(path,timeout=10)
     db.row_factory=sqlite3.Row
     db.execute("PRAGMA busy_timeout=10000")
+    db.execute("PRAGMA synchronous=FULL")
+    db.execute("PRAGMA foreign_keys=ON")
     return db
 
 def initialize(path):
     with db_open(path) as db:
         db.execute("PRAGMA journal_mode=WAL")
+        first_durable_search=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_runs'").fetchone() is None
         db.executescript("""
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS checkpoints(domain TEXT PRIMARY KEY,page INTEGER NOT NULL DEFAULT 1,empty INTEGER NOT NULL DEFAULT 0,checked REAL,done INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS seen(domain TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(domain,digest));
         CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY,url TEXT NOT NULL UNIQUE,domain TEXT NOT NULL,provider TEXT NOT NULL,title TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,checked REAL,detail TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,ts REAL NOT NULL,kind TEXT NOT NULL,message TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS search_runs(id INTEGER PRIMARY KEY, phase TEXT NOT NULL, config TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS search_targets(run_id INTEGER NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE, domain TEXT NOT NULL, seq INTEGER NOT NULL, next_page INTEGER NOT NULL, collected INTEGER NOT NULL DEFAULT 0, empty INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,domain));
+        CREATE TABLE IF NOT EXISTS search_pages(run_id INTEGER NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE, domain TEXT NOT NULL, page INTEGER NOT NULL, received REAL NOT NULL, payload TEXT, result_count INTEGER NOT NULL, warnings INTEGER NOT NULL, fingerprint TEXT NOT NULL DEFAULT '', processed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,domain,page));
         """)
         if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
             db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
+        if first_durable_search:
+            db.execute("UPDATE settings SET value='0' WHERE key='pages' AND value='10'")
         for k,v in DEFAULTS.items():
             db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v,ensure_ascii=False)))
         db.execute("INSERT OR IGNORE INTO settings VALUES('cursor','0')")
@@ -67,7 +75,7 @@ def get_settings(db):
 
 def save_settings(db, incoming):
     out={}
-    bounds={"interval":(90,3600),"timeout":(5,35),"pages":(1,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168)}
+    bounds={"interval":(90,3600),"timeout":(5,35),"pages":(0,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168)}
     for k,(lo,hi) in bounds.items():
         v=incoming.get(k,DEFAULTS[k])
         if type(v) is not int or not lo<=v<=hi: raise ValueError(f"{k}: informe {lo}–{hi}")
@@ -182,6 +190,80 @@ def review(db,mid,approve,authorized=False):
     if approve:
         return db.execute("UPDATE media SET state='approved',detail='' WHERE id=? AND state='review'",(mid,)).rowcount
     return db.execute("DELETE FROM media WHERE id=?",(mid,)).rowcount
+
+def active_search(db):
+    return db.execute("SELECT * FROM search_runs WHERE phase!='complete' ORDER BY id DESC LIMIT 1").fetchone()
+
+def begin_search(db):
+    existing=active_search(db)
+    if existing: return existing
+    cfg=get_settings(db)
+    domains=cfg["domains"]
+    cursor=cfg.get("cursor",0)%len(domains)
+    now=time.time()
+    rid=db.execute("INSERT INTO search_runs(phase,config,created,updated) VALUES('collecting',?,?,?)",
+                   (json.dumps(cfg),now,now)).lastrowid
+    for seq,domain in enumerate(domains[cursor:]+domains[:cursor]):
+        db.execute("INSERT OR IGNORE INTO checkpoints(domain) VALUES(?)",(domain,))
+        row=db.execute("SELECT * FROM checkpoints WHERE domain=?",(domain,)).fetchone()
+        page,empty=(1,0) if row["done"] else (row["page"],row["empty"])
+        db.execute("INSERT INTO search_targets(run_id,domain,seq,next_page,empty) VALUES(?,?,?,?,?)",(rid,domain,seq,page,empty))
+        db.execute("UPDATE checkpoints SET page=?,empty=?,done=0 WHERE domain=?",(page,empty,domain))
+    log(db,"search",f"Rodada {rid}: coleta iniciada.")
+    return active_search(db)
+
+def save_search_page(db,rid,target,data,cfg):
+    """Persist one response and advance its position in the same durable transaction."""
+    domain,page=target["domain"],target["next_page"]
+    rows=data["results"]
+    failures=data.get("unresponsive_engines") or []
+    # Keep only bounded result metadata required for later classification, not media or search-engine HTML.
+    fields={"url":2048,"title":300,"content":800,"thumbnail":2048,"thumbnail_url":2048}
+    metadata=[{k:v[:limit] for k,limit in fields.items() if isinstance((v:=row.get(k)),str) and (k not in ("url","thumbnail","thumbnail_url") or len(v)<=limit)}
+              for row in rows if isinstance(row,dict)]
+    # Detect empty or repeated result sets without classifying or indexing links.
+    urls=sorted({row["url"] for row in metadata if row.get("url")})
+    fingerprint=hashlib.sha256(json.dumps(urls).encode()).hexdigest()
+    repeated=db.execute("SELECT 1 FROM search_pages WHERE run_id=? AND domain=? AND fingerprint=? LIMIT 1",(rid,domain,fingerprint)).fetchone() is not None
+    now=time.time()
+    db.execute("INSERT INTO search_pages(run_id,domain,page,received,payload,result_count,warnings,fingerprint) VALUES(?,?,?,?,?,?,?,?)",
+               (rid,domain,page,now,json.dumps(metadata,ensure_ascii=False),len(rows),len(failures),fingerprint))
+    empty=target["empty"]+1 if not urls or repeated else 0
+    exhausted=empty>=cfg["empty_pages"]
+    collected=target["collected"]+1
+    done=exhausted or (cfg["pages"]>0 and collected>=cfg["pages"])
+    db.execute("UPDATE search_targets SET next_page=?,collected=?,empty=?,done=? WHERE run_id=? AND domain=?",
+               (page+1,collected,empty,int(done),rid,domain))
+    db.execute("UPDATE checkpoints SET page=?,empty=?,done=?,checked=? WHERE domain=?",
+               (page+1,empty,int(exhausted),now,domain))
+    db.execute("UPDATE search_runs SET updated=? WHERE id=?",(now,rid))
+    log(db,"search",f"{domain} · página {page}: {len(rows)} resultados salvos, {len(failures)} avisos.")
+
+def process_search_page(db,rid):
+    """Commit catalog changes and completion marker together; replay after rollback is safe."""
+    if db.execute("SELECT phase FROM search_runs WHERE id=?",(rid,)).fetchone()["phase"]!="processing":
+        raise ValueError("Coleta ainda não concluída.")
+    row=db.execute("SELECT p.* FROM search_pages p JOIN search_targets t ON t.run_id=p.run_id AND t.domain=p.domain WHERE p.run_id=? AND p.processed=0 ORDER BY t.seq,p.page LIMIT 1",(rid,)).fetchone()
+    if not row: return False
+    counts=record_results(db,row["domain"],json.loads(row["payload"]))
+    db.execute("UPDATE search_pages SET processed=1,payload=NULL WHERE run_id=? AND domain=? AND page=?",(rid,row["domain"],row["page"]))
+    db.execute("UPDATE search_runs SET updated=? WHERE id=?",(time.time(),rid))
+    log(db,"search",f"{row['domain']} · página {row['page']}: {counts['new']} novos links, {counts['eligible']} candidatos elegíveis.")
+    return True
+
+def search_history(db):
+    return [dict(r) for r in db.execute("""SELECT r.id,r.phase,r.created,r.updated,
+        (SELECT count(*) FROM search_pages p WHERE p.run_id=r.id) AS pages,
+        (SELECT coalesce(sum(result_count),0) FROM search_pages p WHERE p.run_id=r.id) AS results,
+        (SELECT count(*) FROM search_pages p WHERE p.run_id=r.id AND p.processed=1) AS processed,
+        (SELECT count(*) FROM search_targets t WHERE t.run_id=r.id AND t.done=1) AS domains_done,
+        (SELECT count(*) FROM search_targets t WHERE t.run_id=r.id) AS domains_total
+        FROM search_runs r ORDER BY r.id DESC LIMIT 10""")]
+
+def finish_search(db,rid):
+    db.execute("UPDATE search_runs SET phase='complete',updated=? WHERE id=?",(time.time(),rid))
+    db.execute("DELETE FROM search_runs WHERE phase='complete' AND id NOT IN (SELECT id FROM search_runs WHERE phase='complete' ORDER BY id DESC LIMIT 10)")
+    log(db,"search","Rodada manual concluída.")
 
 def guard_search(cfg,domain,page):
     params={"q":"site:"+domain+(" "+cfg["terms"] if cfg["terms"] else ""),"format":"json","categories":"general","language":cfg["language"],"pageno":str(page),"safesearch":"1"}

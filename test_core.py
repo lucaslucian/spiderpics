@@ -135,6 +135,99 @@ class Tests(unittest.TestCase):
             self.assertTrue(any("1 resultados" in m for m in messages))
             self.assertEqual(messages[-1],"Rodada manual concluída.")
         self.assertFalse(app.JOB["running"])
+    def test_collect_all_before_treatment_and_resume_after_restart(self):
+        with core.db_open(self.path) as db:
+            core.save_settings(db,{"domains":["drive.google.com","gofile.io"],"pages":2})
+        calls=[]
+        def response(cfg,domain,page):
+            calls.append((domain,page))
+            with core.db_open(self.path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],0)
+            if len(calls)==1: app.STOP.set()
+            return {"results":[{"url":f"https://{domain}/file/{page}","title":"Public gallery photo.jpg","content":"Creative Commons"}],"unresponsive_engines":[]}
+        app.STOP.clear()
+        with patch.object(app,"DB",self.path),patch.object(core,"guard_search",side_effect=response),patch.object(app.STOP,"wait",return_value=False):
+            app.run_discovery()
+            with core.db_open(self.path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM search_pages").fetchone()[0],1)
+                self.assertEqual(db.execute("SELECT next_page FROM search_targets WHERE domain='drive.google.com'").fetchone()[0],2)
+                self.assertEqual(db.execute("SELECT phase FROM search_runs").fetchone()[0],"collecting")
+                self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],0)
+            app.STOP.clear()
+            core.initialize(self.path)
+            app.recover_search()
+            self.assertEqual(len(calls),1) # startup performs no search
+            self.assertFalse(app.JOB["running"])
+            app.run_discovery()
+        self.assertEqual(calls,[("drive.google.com",1),("drive.google.com",2),("gofile.io",1),("gofile.io",2)])
+        with core.db_open(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],4)
+            self.assertEqual(db.execute("SELECT phase FROM search_runs").fetchone()[0],"complete")
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=1 AND payload IS NULL").fetchone()[0],4)
+            self.assertEqual(core.search_history(db)[0]["processed"],4)
+    def test_processing_error_rolls_back_and_resumes_without_search(self):
+        with core.db_open(self.path) as db:
+            core.save_settings(db,{"domains":["drive.google.com"],"pages":2})
+        row={"url":"https://drive.google.com/file/d/x","title":"Public gallery photo.jpg","content":"Creative Commons"}
+        original=core.record_results
+        def interrupted(db,domain,rows):
+            original(db,domain,rows)
+            raise RuntimeError("simulated loss during transaction")
+        app.STOP.clear()
+        with patch.object(app,"DB",self.path),patch.object(app.STOP,"wait",return_value=False):
+            with patch.object(core,"guard_search",return_value={"results":[row],"unresponsive_engines":[]}) as search:
+                with patch.object(core,"record_results",side_effect=interrupted):
+                    app.run_discovery()
+                self.assertEqual(search.call_count,2)
+            with core.db_open(self.path) as db:
+                self.assertEqual(db.execute("SELECT phase FROM search_runs").fetchone()[0],"processing")
+                self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],0)
+                self.assertEqual(db.execute("SELECT count(*) FROM seen").fetchone()[0],0)
+                self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=0 AND payload IS NOT NULL").fetchone()[0],2)
+            app.recover_search()
+            with patch.object(core,"guard_search") as search:
+                app.run_discovery()
+                search.assert_not_called()
+        with core.db_open(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=1").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT phase FROM search_runs").fetchone()[0],"complete")
+    def test_empty_pages_limit_and_history_retention(self):
+        with core.db_open(self.path) as db:
+            core.save_settings(db,{"domains":["drive.google.com"],"pages":5,"empty_pages":2})
+        app.STOP.clear()
+        with patch.object(app,"DB",self.path),patch.object(app.STOP,"wait",return_value=False),patch.object(core,"guard_search",return_value={"results":[],"unresponsive_engines":[]}) as search:
+            for _ in range(11): app.run_discovery()
+            self.assertEqual(search.call_count,22)
+        with core.db_open(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM search_runs").fetchone()[0],10)
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages").fetchone()[0],20)
+            self.assertEqual(db.execute("SELECT done FROM checkpoints").fetchone()[0],1)
+    def test_unlimited_search_stops_on_repeated_pages(self):
+        with core.db_open(self.path) as db:
+            cfg=core.save_settings(db,{"domains":["drive.google.com"],"pages":0,"empty_pages":2})
+            self.assertEqual(cfg["pages"],0)
+        row={"url":"https://drive.google.com/file/d/x","title":"Public gallery photo.jpg","content":"Creative Commons"}
+        app.STOP.clear()
+        with patch.object(app,"DB",self.path),patch.object(app.STOP,"wait",return_value=False),patch.object(core,"guard_search",return_value={"results":[row],"unresponsive_engines":[]}) as search:
+            app.run_discovery()
+            self.assertEqual(search.call_count,3)
+        with core.db_open(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=1").fetchone()[0],3)
+            self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],1)
+    def test_save_page_atomic_on_error(self):
+        with core.db_open(self.path) as db:
+            core.save_settings(db,{"domains":["drive.google.com"],"pages":2})
+            run=core.begin_search(db)
+        with self.assertRaises(RuntimeError):
+            with core.db_open(self.path) as db:
+                target=db.execute("SELECT * FROM search_targets").fetchone()
+                core.save_search_page(db,run["id"],target,{"results":[],"unresponsive_engines":[]},json.loads(run["config"]))
+                raise RuntimeError("simulated crash before commit")
+        with core.db_open(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT next_page FROM search_targets").fetchone()[0],1)
+
     def test_unavailable_engines_preserve_checkpoint(self):
         with core.db_open(self.path) as db:
             core.save_settings(db,{"domains":["drive.google.com"],"pages":1})

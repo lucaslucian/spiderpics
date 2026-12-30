@@ -75,65 +75,69 @@ def log_activity(kind,message):
 def run_discovery():
     try:
         with core.db_open(DB) as db:
-            cfg=core.get_settings(db)
-            domains=cfg["domains"]
-            cursor=cfg.get("cursor",0)%len(domains)
-            core.log(db,"search","Operação manual iniciada.")
-        for i in range(len(domains)):
-            if STOP.is_set(): break
-            idx=(cursor+i)%len(domains)
-            domain=domains[idx]
+            run=core.begin_search(db)
+            rid,phase=run["id"],run["phase"]
+            cfg=json.loads(run["config"])
+        while phase=="collecting" and not STOP.is_set():
             with core.db_open(DB) as db:
-                db.execute("INSERT OR IGNORE INTO checkpoints(domain) VALUES(?)",(domain,))
-                row=db.execute("SELECT * FROM checkpoints WHERE domain=?",(domain,)).fetchone()
-                page,empty=(1,0) if row["done"] else (row["page"],row["empty"])
-                db.execute("UPDATE checkpoints SET page=?,empty=?,done=0 WHERE domain=?",(page,empty,domain))
-                save_key(db,"cursor",idx)
-                core.log(db,"search",f"{domain}: retomando na página {page}.")
-            for _ in range(cfg["pages"]):
-                if STOP.is_set(): break
-                with core.db_open(DB) as db:
-                    last=core.get_settings(db).get("last_search",0)
-                wait=max(0,last+cfg["interval"]-time.time())
-                set_job(domain=domain,page=page,message=f"Aguardando intervalo de {wait:.0f}s." if wait else "Consultando Guard.")
-                if wait:
-                    log_activity("search",f"{domain} · página {page}: aguardando {wait:.0f}s para consultar.")
-                if STOP.wait(wait): break
-                set_job(message="Consultando Guard.")
-                log_activity("search",f"{domain} · página {page}: consultando SearXNG Guard.")
-                try:
-                    data=core.guard_search(cfg,domain,page)
-                except Exception:
-                    with core.db_open(DB) as db:
-                        save_key(db,"last_search",time.time())
-                        core.log(db,"warning",f"{domain} · página {page}: Guard indisponível; operação interrompida.")
-                    set_job(message="Guard indisponível. Verifique e continue manualmente.")
-                    return
+                target=db.execute("SELECT * FROM search_targets WHERE run_id=? AND done=0 ORDER BY seq LIMIT 1",(rid,)).fetchone()
+                if target is None:
+                    db.execute("UPDATE search_runs SET phase='processing',updated=? WHERE id=?",(time.time(),rid))
+                    core.log(db,"search",f"Rodada {rid}: coleta completa. Iniciando tratamento local.")
+                    phase="processing"
+                    break
+                last=core.get_settings(db).get("last_search",0)
+            domain,page=target["domain"],target["next_page"]
+            wait=max(0,last+cfg["interval"]-time.time())
+            set_job(domain=domain,page=page,message=f"Aguardando intervalo de {wait:.0f}s." if wait else "Consultando Guard.")
+            if wait: log_activity("search",f"{domain} · página {page}: aguardando {wait:.0f}s para consultar.")
+            if STOP.wait(wait): break
+            set_job(message="Consultando Guard.")
+            # Persist the attempt before network I/O to preserve the minimum cooldown after a crash.
+            with core.db_open(DB) as db:
+                save_key(db,"last_search",time.time())
+                core.log(db,"search",f"{domain} · página {page}: consultando SearXNG Guard.")
+            try:
+                data=core.guard_search(cfg,domain,page)
+            except Exception:
                 with core.db_open(DB) as db:
                     save_key(db,"last_search",time.time())
-                    rows=data["results"]
-                    failures=data.get("unresponsive_engines",[])
-                    if not rows and failures:
-                        core.log(db,"warning",f"{domain} · página {page}: mecanismos indisponíveis; posição preservada.")
-                        set_job(message="Mecanismos indisponíveis. Aguarde a recuperação e continue manualmente.")
+                    core.log(db,"warning",f"{domain} · página {page}: Guard indisponível; posição preservada.")
+                set_job(message="Guard indisponível. Continue manualmente.")
+                return
+            # No classification or catalog writes occur until the complete collection is durable.
+            with core.db_open(DB) as db:
+                save_key(db,"last_search",time.time())
+                if not data["results"] and data.get("unresponsive_engines"):
+                    core.log(db,"warning",f"{domain} · página {page}: mecanismos indisponíveis; posição preservada.")
+                    set_job(message="Mecanismos indisponíveis. Continue manualmente.")
+                    return
+                core.save_search_page(db,rid,target,data,cfg)
+        if phase=="processing" and not STOP.is_set():
+            set_job(domain=None,page=None,message="Tratando páginas salvas localmente.")
+            while not STOP.is_set():
+                with core.db_open(DB) as db:
+                    if not core.process_search_page(db,rid):
+                        core.finish_search(db,rid)
+                        set_job(message="Rodada manual concluída.")
                         return
-                    counts=core.record_results(db,domain,rows)
-                    empty=0 if counts["new"] else empty+1
-                    done=int(empty>=cfg["empty_pages"] or not rows)
-                    core.log(db,"search",f"{domain} · página {page}: {len(rows)} resultados, {counts['new']} novos links, {counts['eligible']} candidatos elegíveis, {len(failures)} avisos.")
-                    db.execute("UPDATE checkpoints SET page=?,empty=?,done=?,checked=? WHERE domain=?",(page+1,empty,done,time.time(),domain))
-                    page+=1
-                    if done: break
-            if STOP.is_set(): break
-            with core.db_open(DB) as db: save_key(db,"cursor",(idx+1)%len(domains))
-        message="Busca pausada." if STOP.is_set() else "Rodada manual concluída."
-        log_activity("search",message)
-        set_job(message=message)
+        log_activity("search","Busca pausada; páginas salvas preservadas.")
+        set_job(message="Pausada. Continue manualmente.")
     except Exception:
-        with core.db_open(DB) as db: core.log(db,"warning","Falha na operação manual; posição registrada até a última página concluída.")
+        log_activity("warning","Falha na operação manual; páginas e posição já gravadas preservadas.")
         set_job(message="Falha na operação. Consulte os registros.")
     finally:
         set_job(running=False)
+
+def recover_search():
+    with core.db_open(DB) as db:
+        pending=core.active_search(db)
+        if pending:
+            log= "Tratamento pendente" if pending["phase"]=="processing" else "Coleta pendente"
+            core.log(db,"system",f"Rodada {pending['id']} recuperada. {log}; aguardando retomada manual.")
+            set_job(running=False,domain=None,page=None,message=log+". Continue manualmente.")
+        else:
+            core.log(db,"system","Serviço iniciado. Aguardando operação manual.")
 
 def start_discovery():
     with JOB_LOCK:
@@ -148,9 +152,10 @@ def snapshot():
         media_types={r["kind"]:r["n"] for r in db.execute("SELECT kind,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY kind")}
         checkpoints=[dict(r) for r in db.execute("SELECT * FROM checkpoints ORDER BY domain")]
         events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 20")]
+        searches=core.search_history(db)
         providers=[dict(r) for r in db.execute("SELECT provider,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY provider ORDER BY n DESC")]
     with JOB_LOCK: job=dict(JOB)
-    return {"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers}
+    return {"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches}
 
 def session_id(handler):
     cookie=SimpleCookie()
@@ -277,8 +282,10 @@ class Handler(BaseHTTPRequestHandler):
                 with JOB_LOCK:
                     if JOB["running"]: raise ValueError("Pause a busca antes de redefinir a posição.")
                     with core.db_open(DB) as db:
+                        db.execute("DELETE FROM search_runs WHERE phase!='complete'")
                         db.execute("DELETE FROM checkpoints"); save_key(db,"cursor",0)
-                        core.log(db,"search","Posição da fila redefinida manualmente; catálogo e duplicatas preservados.")
+                        core.log(db,"search","Posição redefinida e rodada pendente descartada; catálogo preservado.")
+                    JOB.update(domain=None,page=None,message="Posição redefinida.")
             elif path=="/api/add":
                 with core.db_open(DB) as db:
                     core.add_manual(db,body.get("url"),body.get("title"),body.get("kind"),body.get("authorized"),body.get("thumbnail_url",""))
@@ -357,7 +364,7 @@ def main():
     STATE.mkdir(parents=True,exist_ok=True)
     if not AUTH.exists(): raise SystemExit("Configure a senha antes de iniciar.")
     core.initialize(DB)
-    log_activity("system","Serviço iniciado. Aguardando operação manual.")
+    recover_search()
     serve_interfaces(BIND_IPS,PORT)
 
 if __name__=="__main__": main()
