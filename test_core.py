@@ -814,13 +814,71 @@ class Tests(unittest.TestCase):
             self.assertIsNotNone(core.next_validation_item(db,cfg,now=107201))
     def test_unavailable_engines_preserve_checkpoint(self):
         with core.db_open(self.path) as db:
-            core.save_settings(db,{"domains":["drive.google.com"],"pages":1})
+            core.save_settings(db,{"domains":["drive.google.com","gofile.io"],"pages":1})
+        calls=[]
+        def response(cfg,domain,page):
+            calls.append((domain,page))
+            if domain.startswith("drive"):
+                return {"results":[],"unresponsive_engines":[["guard","busy"]]}
+            app.STOP.set()
+            return {"results":[{"url":"https://gofile.io/d/example","title":"Photo.jpg"}],"unresponsive_engines":[["google","timeout"]]}
         app.STOP.clear()
-        with patch.object(app,"DB",self.path),patch.object(core,"guard_search",return_value={"results":[],"unresponsive_engines":[["guard","busy"]]}):
+        with patch.object(app,"DB",self.path),patch.object(core,"guard_search",side_effect=response),patch.object(app.STOP,"wait",return_value=False):
             app.run_discovery()
+        app.STOP.clear()
+        self.assertEqual(calls,[("drive.google.com/file/d/",1),("gofile.io/d/",1)])
+        core.initialize(self.path)
         with core.db_open(self.path) as db:
-            self.assertEqual(db.execute("SELECT page FROM checkpoints").fetchone()[0],1)
-            event=db.execute("SELECT warnings_json FROM activity ORDER BY id DESC LIMIT 1").fetchone()
+            targets=db.execute("SELECT * FROM search_targets ORDER BY seq").fetchall()
+            first,second=targets
+            self.assertEqual((first["next_page"],first["failures"],first["done"]),(1,1,0))
+            self.assertGreater(first["retry_at"],time.time())
+            self.assertEqual((second["next_page"],second["done"]),(2,1))
+            self.assertIsNone(core.next_search_target(db,first["run_id"],core.get_settings(db),now=first["retry_at"]-1))
+            self.assertEqual(core.pending_search_retry(db,first["run_id"]),first["retry_at"])
+            retry=core.next_search_target(db,first["run_id"],core.get_settings(db),now=first["retry_at"])
+            self.assertEqual(retry["next_page"],1)
+            core.save_search_page(db,first["run_id"],retry,{"results":[]},core.get_settings(db))
+            self.assertIsNone(core.pending_search_retry(db,first["run_id"]))
+            self.assertEqual(db.execute("SELECT failures FROM search_targets WHERE domain LIKE 'drive%'").fetchone()[0],0)
+            event=db.execute("SELECT warnings_json FROM activity WHERE kind='warning' ORDER BY id DESC LIMIT 1").fetchone()
             self.assertEqual(json.loads(event[0]),[{"engine":"guard","reason":"Ocupado"}])
+
+    def test_guard_transport_failure_does_not_end_discovery(self):
+        with core.db_open(self.path) as db:
+            core.save_settings(db,{"domains":["drive.google.com","gofile.io"],"pages":1})
+        app.STOP.clear()
+        calls=[]
+        def response(cfg,domain,page):
+            calls.append((domain,page))
+            if domain.startswith("drive"): raise TimeoutError()
+            app.STOP.set()
+            return {"results":[],"unresponsive_engines":[]}
+        with patch.object(app,"DB",self.path),patch.object(core,"guard_search",side_effect=response),patch.object(app.STOP,"wait",return_value=False):
+            app.run_discovery()
+        app.STOP.clear()
+        self.assertEqual(calls,[("drive.google.com/file/d/",1),("gofile.io/d/",1)])
+        with core.db_open(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT last_error FROM search_targets WHERE domain LIKE 'drive%'").fetchone()[0],"Guard indisponível")
+
+    def test_all_search_targets_deferred_wait_without_query(self):
+        with core.db_open(self.path) as db:
+            cfg=core.save_settings(db,{"domains":["drive.google.com"],"pages":1})
+            run=core.begin_search(db)
+            target=core.next_search_target(db,run["id"],cfg)
+            core.defer_search_target(db,run["id"],target,"Guard indisponível")
+        app.STOP.clear()
+        def pause(wait):
+            self.assertGreater(wait,0)
+            app.STOP.set()
+            return True
+        with patch.object(app,"DB",self.path),patch.object(core,"guard_search") as query,patch.object(app.STOP,"wait",side_effect=pause):
+            app.run_discovery()
+            query.assert_not_called()
+        app.STOP.clear()
+        with core.db_open(self.path) as db:
+            self.assertEqual(core.active_search(db)["phase"],"collecting")
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages").fetchone()[0],0)
 
 if __name__=="__main__": unittest.main(verbosity=2)

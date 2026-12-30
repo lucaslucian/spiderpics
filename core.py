@@ -91,6 +91,9 @@ def initialize(path):
         CREATE TABLE IF NOT EXISTS search_targets(run_id INTEGER NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE, domain TEXT NOT NULL, seq INTEGER NOT NULL, next_page INTEGER NOT NULL, collected INTEGER NOT NULL DEFAULT 0, empty INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,domain));
         CREATE TABLE IF NOT EXISTS search_pages(run_id INTEGER NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE, domain TEXT NOT NULL, page INTEGER NOT NULL, received REAL NOT NULL, payload TEXT, result_count INTEGER NOT NULL, warnings INTEGER NOT NULL, fingerprint TEXT NOT NULL DEFAULT '', processed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,domain,page));
         """)
+        target_columns={r["name"] for r in db.execute("PRAGMA table_info(search_targets)")}
+        for column,definition in (("retry_at","REAL NOT NULL DEFAULT 0"),("failures","INTEGER NOT NULL DEFAULT 0"),("last_error","TEXT NOT NULL DEFAULT ''")):
+            if column not in target_columns: db.execute(f"ALTER TABLE search_targets ADD COLUMN {column} {definition}")
         if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
             db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
         media_columns={r["name"] for r in db.execute("PRAGMA table_info(media)")}
@@ -421,9 +424,21 @@ def begin_search(db):
     log(db,"search",f"Rodada {rid}: coleta iniciada.")
     return active_search(db)
 
-def next_search_target(db,rid,cfg):
+def next_search_target(db,rid,cfg,now=None):
     """Advance in persisted batches: lower completed batch first, then original order."""
-    return db.execute("SELECT * FROM search_targets WHERE run_id=? AND done=0 ORDER BY CAST(collected / ? AS INTEGER),seq LIMIT 1",(rid,cfg.get("batch_pages",DEFAULTS["batch_pages"]))).fetchone()
+    return db.execute("SELECT * FROM search_targets WHERE run_id=? AND done=0 AND retry_at<=? ORDER BY CAST(collected / ? AS INTEGER),seq LIMIT 1",(rid,time.time() if now is None else now,cfg.get("batch_pages",DEFAULTS["batch_pages"]))).fetchone()
+
+def pending_search_retry(db,rid):
+    return db.execute("SELECT min(retry_at) FROM search_targets WHERE run_id=? AND done=0",(rid,)).fetchone()[0]
+
+def defer_search_target(db,rid,target,reason,now=None):
+    now=time.time() if now is None else now
+    failures=target["failures"]+1
+    retry_at=now+min(900,60*2**min(failures-1,4))
+    db.execute("UPDATE search_targets SET retry_at=?,failures=?,last_error=? WHERE run_id=? AND domain=?",
+               (retry_at,failures,reason,rid,target["domain"]))
+    db.execute("UPDATE search_runs SET updated=? WHERE id=?",(now,rid))
+    return retry_at
 
 def save_search_page(db,rid,target,data,cfg):
     """Persist one response and advance its position in the same durable transaction."""
@@ -445,7 +460,7 @@ def save_search_page(db,rid,target,data,cfg):
     exhausted=empty>=cfg["empty_pages"]
     collected=target["collected"]+1
     done=exhausted or (cfg["pages"]>0 and collected>=cfg["pages"])
-    db.execute("UPDATE search_targets SET next_page=?,collected=?,empty=?,done=? WHERE run_id=? AND domain=?",
+    db.execute("UPDATE search_targets SET next_page=?,collected=?,empty=?,done=?,retry_at=0,failures=0,last_error='' WHERE run_id=? AND domain=?",
                (page+1,collected,empty,int(done),rid,domain))
     db.execute("UPDATE checkpoints SET page=?,empty=?,done=?,checked=? WHERE domain=?",
                (page+1,empty,int(done),now,domain))

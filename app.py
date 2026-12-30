@@ -105,15 +105,23 @@ def run_discovery():
             if STOP.is_set(): break
             with core.db_open(DB) as db:
                 target=core.next_search_target(db,rid,cfg)
-                if target is None:
+                retry_at=core.pending_search_retry(db,rid) if target is None else None
+                if target is None and retry_at is None:
                     db.execute("UPDATE search_runs SET phase='processing',updated=? WHERE id=?",(time.time(),rid))
                     core.log(db,"search",f"Rodada {rid}: coleta completa. Finalizando tratamento local.")
                     phase="processing"
                     break
                 deadline,previous_delay=core.search_cooldown(db)
+            if target is None:
+                until=max(retry_at,deadline)
+                wait=max(0,until-time.time())
+                set_job(domain=None,page=None,wait_until=until,wait_delay=0,wait_reason="Consultas adiadas",message="Consultas adiadas.")
+                if wait: log_activity("search",f"Consultas restantes adiadas; próxima tentativa em {wait:.0f}s.")
+                if STOP.wait(wait): break
+                continue
             domain,page=target["domain"],target["next_page"]
             wait=max(0,deadline-time.time())
-            set_job(domain=domain,page=page,wait_until=deadline if wait else 0,wait_delay=previous_delay,message="Aguardando intervalo." if wait else "Consultando Guard.")
+            set_job(domain=domain,page=page,wait_until=deadline if wait else 0,wait_delay=previous_delay,wait_reason="",message="Aguardando intervalo." if wait else "Consultando Guard.")
             if wait: log_activity("search",f"{domain} · página {page}: aguardando {wait:.0f}s (intervalo sorteado: {previous_delay}s).")
             if STOP.wait(wait): break
             set_job(message="Consultando Guard.",wait_until=0)
@@ -126,16 +134,18 @@ def run_discovery():
             except Exception:
                 with core.db_open(DB) as db:
                     core.finish_search_attempt(db,delay)
-                    core.log(db,"warning",f"{domain} · página {page}: Guard indisponível; posição preservada.")
-                set_job(message="Guard indisponível. Continue manualmente.")
-                return
+                    until=core.defer_search_target(db,rid,target,"Guard indisponível")
+                    # A transport failure may affect every target. Preserve a minimum global pause.
+                    core.save_search_timing(db,max(delay,60),time.time())
+                    core.log(db,"warning",f"{domain} · página {page}: Guard indisponível; adiada por {max(0,until-time.time()):.0f}s. Continuando outras consultas.")
+                continue
             # Commit each response before local treatment on the next iteration.
             with core.db_open(DB) as db:
                 core.finish_search_attempt(db,delay)
                 if not data["results"] and data.get("unresponsive_engines"):
-                    core.log(db,"warning",f"{domain} · página {page}: mecanismos indisponíveis; posição preservada.",warnings=core.engine_warnings(data.get("unresponsive_engines")))
-                    set_job(message="Mecanismos indisponíveis. Continue manualmente.")
-                    return
+                    until=core.defer_search_target(db,rid,target,"Resposta inconclusiva dos buscadores")
+                    core.log(db,"warning",f"{domain} · página {page}: resposta inconclusiva; adiada por {max(0,until-time.time()):.0f}s. Continuando outras consultas.",warnings=core.engine_warnings(data.get("unresponsive_engines")))
+                    continue
                 core.save_search_page(db,rid,target,data,cfg)
         if phase=="processing" and not STOP.is_set():
             set_job(domain=None,page=None,message="Tratando páginas salvas localmente.")
@@ -264,6 +274,9 @@ def snapshot():
         targets={p for d in cfg["domains"] for p in cfg["search_prefixes"][d]}
         if active: targets.update(r["domain"] for r in db.execute("SELECT domain FROM search_targets WHERE run_id=?",(active["id"],)))
         checkpoints=[dict(r) for r in db.execute("SELECT * FROM checkpoints ORDER BY domain") if r["domain"] in targets]
+        if active:
+            deferred={r["domain"]:dict(r) for r in db.execute("SELECT domain,retry_at,failures,last_error FROM search_targets WHERE run_id=?",(active["id"],))}
+            for checkpoint in checkpoints: checkpoint.update(deferred.get(checkpoint["domain"],{}))
         events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 20")]
         validation_events=[dict(r) for r in db.execute("SELECT * FROM activity WHERE kind='validation' ORDER BY id DESC LIMIT 20")]
         for event in events+validation_events: event["warnings"]=json.loads(event.pop("warnings_json"))
@@ -275,7 +288,10 @@ def snapshot():
     with JOB_LOCK: job=dict(JOB)
     if job.get("running") and job.get("wait_until"):
         remaining=max(0,job["wait_until"]-time.time())
-        job["message"]=f"Aguardando {remaining:.0f}s (intervalo sorteado: {job.get('wait_delay',0)}s)."
+        if job.get("wait_reason"):
+            job["message"]=f"{job['wait_reason']} · próxima tentativa em {remaining:.0f}s."
+        else:
+            job["message"]=f"Aguardando {remaining:.0f}s (intervalo sorteado: {job.get('wait_delay',0)}s)."
     with VALIDATION_JOB_LOCK: validation=dict(VALIDATION_JOB)
     if validation.get("running") and validation.get("wait_until"):
         remaining=max(0,validation["wait_until"]-time.time())

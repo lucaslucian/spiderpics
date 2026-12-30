@@ -47,6 +47,10 @@
   </main>
 </div>
 <dialog id="add-dialog"><form id="add-form"><h2>Adicionar mídia</h2><label>Título<input id="add-title" maxlength="300" placeholder="Nome da mídia"></label><label>Link HTTPS<input id="add-url" type="url" required maxlength="2048" placeholder="https://..."></label><label>Link da miniatura (opcional)<input id="add-thumbnail" type="url" maxlength="2048" placeholder="https://..."></label><label>Tipo<select id="add-kind"><option value="unknown">Não identificado</option><option value="image">Foto</option><option value="video">Vídeo</option><option value="folder">Pasta</option></select></label><label class="check"><input type="checkbox" id="authorized" required> Confirmo que tenho autorização para catalogar esta mídia.</label><div class="actions"><button type="button" id="add-close">Cancelar</button><button type="submit" class="primary">Adicionar</button></div></form></dialog>
+<dialog id="preview-dialog" class="viewer-dialog preview-dialog">
+  <div class="viewer-head"><div><h2 id="preview-title">Visualizar mídia</h2><p id="preview-status" class="muted" role="status"></p></div><div class="actions"><a id="preview-direct" target="_blank" rel="noopener noreferrer">Abrir diretamente</a><button id="preview-page">Página pelo servidor</button><button id="preview-close">Fechar</button></div></div>
+  <div id="preview-content" class="preview-content"></div>
+</dialog>
 <dialog id="viewer-dialog" class="viewer-dialog">
   <div class="viewer-head"><div><h2>Navegador no servidor</h2><p id="viewer-status" class="muted" role="status"></p></div><div class="actions"><a id="viewer-direct" target="_blank" rel="noopener noreferrer">Abrir diretamente</a><button id="viewer-close">Fechar</button></div></div>
   <img id="viewer-frame" alt="Página renderizada no servidor; clique ou role para interagir" hidden>
