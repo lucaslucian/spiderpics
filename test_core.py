@@ -822,13 +822,13 @@ class Tests(unittest.TestCase):
         with core.db_open(self.path) as db:
             self.assertIsNone(core.next_validation_item(db,cfg,now=107199))
             self.assertIsNotNone(core.next_validation_item(db,cfg,now=107201))
-    def test_daily_schedule_persists_and_skips_overlap(self):
+    def test_six_hour_schedule_persists_and_skips_overlap(self):
         now=time.time()
         with core.db_open(self.path) as db:
             cfg=core.get_settings(db)
             self.assertTrue(cfg["auto_search"])
-            self.assertEqual(cfg["auto_hours"],24)
-            self.assertAlmostEqual(cfg["next_auto_at"],now+86400,delta=2)
+            self.assertEqual(cfg["auto_hours"],6)
+            self.assertAlmostEqual(cfg["next_auto_at"],now,delta=2)
             db.execute("UPDATE settings SET value=? WHERE key='next_auto_at'",(json.dumps(now-1),))
         with patch.object(app,"DB",self.path),patch.object(app,"JOB",{"running":False}),patch.object(app,"start_validation") as validation,patch.object(app.threading,"Thread") as threads:
             self.assertTrue(app.start_cycle(automatic=True,now=now))
@@ -836,16 +836,16 @@ class Tests(unittest.TestCase):
             validation.assert_called_once()
             self.assertFalse(app.start_cycle(automatic=True,now=now+10))
             # A due tick with an existing job must not make a second worker.
-            self.assertFalse(app.start_cycle(automatic=True,now=now+86400))
+            self.assertFalse(app.start_cycle(automatic=True,now=now+21600))
             self.assertEqual(threads.call_count,1)
             core.initialize(self.path)
             with core.db_open(self.path) as db:
-                self.assertEqual(core.get_settings(db)["next_auto_at"],now+2*86400)
+                self.assertEqual(core.get_settings(db)["next_auto_at"],now+2*21600)
                 core.save_settings(db,{"auto_search":False})
             app.JOB["running"]=False
-            self.assertFalse(app.start_cycle(automatic=True,now=now+3*86400))
+            self.assertFalse(app.start_cycle(automatic=True,now=now+3*21600))
             self.assertEqual(threads.call_count,1)
-            self.assertTrue(app.start_cycle(automatic=False,now=now+3*86400))
+            self.assertTrue(app.start_cycle(automatic=False,now=now+3*21600))
 
     def test_profiles_independent_pagination(self):
         with core.db_open(self.path) as db:
@@ -881,6 +881,108 @@ class Tests(unittest.TestCase):
             core.record_results(db,"drive.google.com",[{**row,"content":"example video.mp4"}])
             item=db.execute("SELECT * FROM media").fetchone()
             self.assertEqual((item["category"],item["state"],item["access_authorized"]),("video","triage",0))
+
+    def test_deferred_target_resumes_same_page_next_cycle(self):
+        with core.db_open(self.path) as db:
+            cfg=core.save_settings(db,{"domains":["drive.google.com"],"pages":15})
+            run=core.begin_search(db);rid=run["id"]
+            target=core.next_search_target(db,rid,cfg)
+            core.save_search_page(db,rid,target,{"results":[{"url":"https://drive.google.com/file/d/x"}]},cfg)
+            for i in range(3):
+                target=core.next_search_target(db,rid,cfg,now=time.time()+3600)
+                self.assertEqual(target["next_page"],2)
+                retry=core.defer_search_target(db,rid,target,"Resposta inconclusiva")
+            self.assertIsNone(retry)
+            self.assertIsNone(core.pending_search_retry(db,rid))
+            while core.process_search_page(db,rid): pass
+            core.finish_search(db,rid)
+            self.assertEqual(core.search_history(db)[0]["domains_deferred"],1)
+            self.assertEqual(core.search_history(db)[0]["domains_done"],0)
+            run=core.begin_search(db)
+            target=core.next_search_target(db,run["id"],cfg)
+            self.assertEqual((target["next_page"],target["failures"]),(2,0))
+
+    def test_quality_counts_and_irrelevant_pagination(self):
+        with core.db_open(self.path) as db:
+            cfg=core.save_settings(db,{"domains":["drive.google.com"],"pages":15,"empty_pages":2})
+            rid=core.begin_search(db)["id"]
+            t=core.next_search_target(db,rid,cfg)
+            data={"results":[{"url":"https://drive.google.com/file/d/x","title":"photo.jpg","engines":["bing","yandex"],"engine":"bing"},{"url":"https://drive.google.com/drive/my-drive","engine":"bing"}],"unresponsive_engines":[["google","timeout"]]}
+            core.save_search_page(db,rid,t,data,cfg)
+            self.assertTrue(core.process_search_page(db,rid))
+            quality=core.discovery_quality(db)
+            engines={r["engine"]:r for r in quality["engines"]}
+            self.assertEqual((engines["bing"]["hits"],engines["bing"]["relevant"]),(2,1))
+            self.assertEqual(engines["yandex"]["hits"],1)
+            self.assertEqual(engines["google"]["warnings"],1)
+            self.assertEqual((quality["providers"][0]["raw"],quality["providers"][0]["triage"]),(2,1))
+            for url in ("https://other.invalid/one","https://other.invalid/two"):
+                t=core.next_search_target(db,rid,cfg)
+                core.save_search_page(db,rid,t,{"results":[{"url":url}]},cfg)
+            self.assertIsNone(core.next_search_target(db,rid,cfg))
+
+    def test_retry_selects_only_guard_eligible_engines(self):
+        info={"allowed":["bing","google","yandex","mwmbl","brave"],"interval_seconds":15,"providers":[{"name":"google","blocked_until":200},{"name":"yandex","last_start":96}]}
+        cfg={"engines":[{"name":name,"enabled":name!="mwmbl","categories":["images"] if name=="brave" else ["general"]} for name in info["allowed"]]+[{"name":"unapproved","enabled":True,"categories":["general"]}]}
+        self.assertEqual(core.available_guard_engines(info,cfg,now=100),["bing"])
+        requests=[]
+        responses=[info,cfg,{"results":[]}]
+        class Response:
+            status=200
+            def read(self,n):return json.dumps(responses.pop(0)).encode()
+        class Connection:
+            def __init__(self,*args,**kwargs): pass
+            def request(self,method,path): requests.append(path)
+            def getresponse(self):return Response()
+            def close(self): pass
+        with patch.object(core.http.client,"HTTPConnection",Connection),patch.object(core.time,"time",return_value=100):
+            core.guard_search(dict(core.DEFAULTS,_retry_available_engines=True),"drive.google.com/file/d/",1)
+        self.assertEqual(requests[:2],["/status","/config"])
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(requests[2]).query)["engines"],["bing"])
+
+    def test_share_viewer_metadata_without_downloading_media(self):
+        url="https://www.dropbox.com/scl/fi/example/video.mp4?rlkey=abc&dl=1"
+        with patch.object(core,"validate_link",return_value=("pending","Página HTML acessível; tipo de mídia não confirmado")),patch.object(core,"read_share_viewer",return_value=(200,("video.mp4","video","https://www.dropbox.com/preview/example"))) as html:
+            data=core.provider_metadata(url,5)
+            self.assertEqual((data["state"],data["kind"],data["metadata_mime"]),("pending","video",""))
+            self.assertEqual(data["thumbnail"],"https://www.dropbox.com/preview/example")
+            html.assert_called_once_with(url,5)
+        class Response:
+            status=200
+            def getheader(self,key):return "video/mp4" if key=="Content-Type" else None
+            def read(self,n):raise AssertionError("Media must not be read")
+        with patch.object(core.http.client,"HTTPSConnection") as conn:
+            conn.return_value.getresponse.return_value=Response()
+            self.assertEqual(core.read_share_viewer(url,5),(200,None))
+            path=conn.return_value.request.call_args.args[1]
+            self.assertEqual(path,"/scl/fi/example/video.mp4?rlkey=abc")
+
+    def test_six_hour_migration_only_once(self):
+        with core.db_open(self.path) as db:
+            db.execute("DELETE FROM settings WHERE key='six_hour_cycle_v1'")
+            db.execute("UPDATE settings SET value='24' WHERE key='auto_hours'")
+            db.execute("UPDATE settings SET value='false' WHERE key='auto_search'")
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            cfg=core.get_settings(db)
+            self.assertEqual((cfg["auto_hours"],cfg["auto_search"]),(6,True))
+            self.assertLessEqual(cfg["next_auto_at"],time.time())
+            core.save_settings(db,{"auto_search":False,"auto_hours":12})
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            cfg=core.get_settings(db)
+            self.assertEqual((cfg["auto_hours"],cfg["auto_search"]),(12,False))
+
+    def test_guard_hold_preserves_all_positions_without_search(self):
+        with core.db_open(self.path) as db:
+            core.save_settings(db,{"domains":["drive.google.com","gofile.io"],"pages":15})
+        app.STOP.clear()
+        with patch.object(app,"DB",self.path),patch.object(app.STOP,"wait",return_value=False),patch.object(core,"guard_search",return_value={"results":[],"unresponsive_engines":[["guard","safety hold"]],"guard_hold_until":time.time()+60}) as query:
+            app.run_discovery()
+            query.assert_called_once()
+        with core.db_open(self.path) as db:
+            self.assertEqual(core.search_history(db)[0]["domains_deferred"],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM checkpoints WHERE resume_next=1 AND page=1").fetchone()[0],2)
 
     def test_unavailable_engines_preserve_checkpoint(self):
         with core.db_open(self.path) as db:

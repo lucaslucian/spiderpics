@@ -111,7 +111,7 @@ PY
         printf "SpiderPics disponível em:\n"
         IFS=, read -ra addresses <<< "$bind"
         for address in "${addresses[@]}"; do echo "http://$address:$port"; done
-        echo "Agendamento disponível no dashboard (padrão: 24 horas)."
+        echo "Agendamento disponível no dashboard (padrão: 6 horas)."
         if [ -f /opt/spiderpics-app/viewer/.env ]; then bash install-viewer.sh; fi
         exit 0
     fi

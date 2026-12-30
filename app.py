@@ -130,21 +130,31 @@ def run_discovery():
                 delay=core.begin_search_attempt(db,cfg["timeout"])
                 core.log(db,"search",f"{domain} · página {page}: consultando SearXNG Guard. Próximo intervalo: {delay}s.")
             try:
-                data=core.guard_search(cfg,domain,page)
+                data=core.guard_search(dict(cfg,_retry_available_engines=True) if target["failures"] else cfg,domain,page)
             except Exception:
                 with core.db_open(DB) as db:
                     core.finish_search_attempt(db,delay)
                     until=core.defer_search_target(db,rid,target,"Guard indisponível")
                     # A transport failure may affect every target. Preserve a minimum global pause.
                     core.save_search_timing(db,max(delay,60),time.time())
-                    core.log(db,"warning",f"{domain} · página {page}: Guard indisponível; adiada por {max(0,until-time.time()):.0f}s. Continuando outras consultas.")
+                    core.record_engine_stats(db,rid,domain,{"results":[],"unresponsive_engines":[["guard","unavailable"]]})
+                    retry_text="retomada no próximo ciclo" if until is None else f"adiada por {max(0,until-time.time()):.0f}s"
+                    core.log(db,"warning",f"{domain} · página {page}: Guard indisponível; {retry_text}. Continuando outras consultas.")
                 continue
             # Commit each response before local treatment on the next iteration.
             with core.db_open(DB) as db:
                 core.finish_search_attempt(db,delay)
+                if data.get("guard_hold_until"):
+                    for item in db.execute("SELECT * FROM search_targets WHERE run_id=? AND done=0",(rid,)).fetchall():
+                        core.postpone_target(db,rid,item,"Suspensão global do Guard",time.time())
+                    core.record_engine_stats(db,rid,domain,data)
+                    core.log(db,"warning","Guard em suspensão global: consultas restantes preservadas para o próximo ciclo.",warnings=core.engine_warnings(data.get("unresponsive_engines")))
+                    continue
                 if not data["results"] and data.get("unresponsive_engines"):
                     until=core.defer_search_target(db,rid,target,"Resposta inconclusiva dos buscadores")
-                    core.log(db,"warning",f"{domain} · página {page}: resposta inconclusiva; adiada por {max(0,until-time.time()):.0f}s. Continuando outras consultas.",warnings=core.engine_warnings(data.get("unresponsive_engines")))
+                    core.record_engine_stats(db,rid,domain,data)
+                    retry_text="retomada no próximo ciclo" if until is None else f"adiada por {max(0,until-time.time()):.0f}s"
+                    core.log(db,"warning",f"{domain} · página {page}: resposta inconclusiva; {retry_text}. Continuando outras consultas.",warnings=core.engine_warnings(data.get("unresponsive_engines")))
                     continue
                 core.save_search_page(db,rid,target,data,cfg)
         if phase=="processing" and not STOP.is_set():
@@ -153,7 +163,8 @@ def run_discovery():
                 with core.db_open(DB) as db:
                     if not core.process_search_page(db,rid):
                         core.finish_search(db,rid)
-                        set_job(message="Rodada concluída.")
+                        deferred=db.execute("SELECT count(*) FROM search_targets WHERE run_id=? AND deferred=1",(rid,)).fetchone()[0]
+                        set_job(message=f"Rodada concluída · {deferred} consultas para o próximo ciclo." if deferred else "Rodada concluída.")
                         return
         log_activity("search","Busca pausada; páginas salvas preservadas.")
         set_job(message="Pausada. Retomada manual ou na próxima execução agendada.")
@@ -302,8 +313,14 @@ def snapshot():
         if active: targets.update(r["domain"] for r in db.execute("SELECT domain FROM search_targets WHERE run_id=?",(active["id"],)))
         checkpoints=[dict(r) for r in db.execute("SELECT * FROM checkpoints ORDER BY domain") if r["domain"] in targets]
         if active:
-            deferred={r["domain"]:dict(r) for r in db.execute("SELECT domain,retry_at,failures,last_error FROM search_targets WHERE run_id=?",(active["id"],))}
-            for checkpoint in checkpoints: checkpoint.update(deferred.get(checkpoint["domain"],{}))
+            deferred={r["domain"]:dict(r) for r in db.execute("SELECT domain,retry_at,failures,last_error,deferred FROM search_targets WHERE run_id=?",(active["id"],))}
+            for checkpoint in checkpoints:
+                target=deferred.get(checkpoint["domain"])
+                if target:
+                    checkpoint.update(target)
+                    if not target["deferred"]: checkpoint["resume_next"]=0
+        quality=core.discovery_quality(db)
+        confidence={r["confidence"]:r["n"] for r in db.execute("""SELECT CASE WHEN verification_result='available' AND kind IN ('image','video') THEN 'confirmed' WHEN kind IN ('image','video') THEN 'probable' ELSE 'unknown' END AS confidence,count(*) AS n FROM media WHERE state IN ('triage','awaiting','review','approved','available','pending') GROUP BY confidence""")}
         events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 20")]
         validation_events=[dict(r) for r in db.execute("SELECT * FROM activity WHERE kind='validation' ORDER BY id DESC LIMIT 20")]
         for event in events+validation_events: event["warnings"]=json.loads(event.pop("warnings_json"))
@@ -323,7 +340,7 @@ def snapshot():
     if validation.get("running") and validation.get("wait_until"):
         remaining=max(0,validation["wait_until"]-time.time())
         validation["message"]=f"Aguardando {remaining:.0f}s (intervalo sorteado: {validation.get('wait_delay',0)}s)."
-    return {"schedule":{"enabled":cfg["auto_search"],"hours":cfg["auto_hours"],"next_at":cfg["next_auto_at"]},"validation":validation,"validation_events":validation_events,"validation_queue":queue,"validation_blocks":blocks,"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches,"blacklist_count":blacklist_count}
+    return {"quality":quality,"confidence":confidence,"schedule":{"enabled":cfg["auto_search"],"hours":cfg["auto_hours"],"next_at":cfg["next_auto_at"]},"validation":validation,"validation_events":validation_events,"validation_queue":queue,"validation_blocks":blocks,"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches,"blacklist_count":blacklist_count}
 
 def session_id(handler):
     cookie=SimpleCookie()
@@ -568,13 +585,19 @@ class Handler(BaseHTTPRequestHandler):
                 term=p.get("q","")[:100]
                 kind=p.get("kind","")
                 if kind not in ("","image","video","unknown","folder"): raise ValueError("Tipo inválido")
+                confidence=p.get("confidence","")
+                if confidence not in ("","confirmed","probable","unknown"): raise ValueError("Confiança inválida")
                 category=p.get("category","")
                 if category and category not in core.CATEGORIES: raise ValueError("Categoria inválida")
                 with core.db_open(DB) as db:
                     where=f"state IN {state} AND (title LIKE ? OR provider LIKE ? OR metadata_name LIKE ? OR file_format LIKE ?)"+(" AND kind=?" if kind else "")+(" AND category=?" if category else "")
                     args=("%"+term+"%",)*4+((kind,) if kind else ())+((category,) if category else ())
+                    if confidence:
+                        confidence_sql="CASE WHEN verification_result='available' AND kind IN ('image','video') THEN 'confirmed' WHEN kind IN ('image','video') THEN 'probable' ELSE 'unknown' END"
+                        where+=" AND ("+confidence_sql+")=?"
+                        args+=(confidence,)
                     total=db.execute("SELECT count(*) FROM media WHERE "+where,args).fetchone()[0]
-                    items=[dict(r) for r in db.execute("SELECT * FROM media WHERE "+where+" ORDER BY id DESC LIMIT 30 OFFSET ?",args+((page-1)*30,))]
+                    items=[dict(r) for r in db.execute("SELECT * FROM media WHERE "+where+" ORDER BY CASE WHEN verification_result='available' AND kind IN ('image','video') THEN 0 WHEN kind IN ('image','video') THEN 1 ELSE 2 END,id DESC LIMIT 30 OFFSET ?",args+((page-1)*30,))]
                 # Review records expose only metadata, not raw links, until authorization.
                 for item in items:
                     item["preview_url"]=core.preview_url(item)

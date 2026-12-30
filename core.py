@@ -55,7 +55,7 @@ DEFAULTS = {
     "interval_min": 30, "interval_max": 40, "timeout": 35, "pages": 15, "batch_pages": 5, "empty_pages": 2,
     "language": "all", "time_range": "month", "guard_port": 8890,
     "domains": SEARCH_DOMAINS.copy(), "terms": "", "search_prefixes": {k:list(v) for k,v in SEARCH_PREFIXES.items()},
-    "auto_search": True, "auto_hours":24, "search_profiles":["image","video"], "profile_pages":3,
+    "auto_search": True, "auto_hours":6, "search_profiles":["image","video"], "profile_pages":3,
     "validation_timeout": 20, "recheck_days": 7, "retry_hours": 24, "validation_block_hours":24, "validation_rate_hours":1,
 }
 IMAGE_EXT = r"\.(?:jpg|jpeg|png|webp|gif|avif|bmp|tiff?|heic|heif|svg|dng|cr2|cr3|nef|arw|raf|orf|rw2|apng|jxl)(?=$|[\s?#)\]])"
@@ -168,11 +168,14 @@ def initialize(path):
         CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,ts REAL NOT NULL,kind TEXT NOT NULL,message TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS search_runs(id INTEGER PRIMARY KEY, phase TEXT NOT NULL, config TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS search_targets(run_id INTEGER NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE, domain TEXT NOT NULL, seq INTEGER NOT NULL, next_page INTEGER NOT NULL, collected INTEGER NOT NULL DEFAULT 0, empty INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,domain));
+        CREATE TABLE IF NOT EXISTS search_engine_stats(run_id INTEGER NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE, engine TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, relevant INTEGER NOT NULL DEFAULT 0, pages INTEGER NOT NULL DEFAULT 0, warnings INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,engine));
         CREATE TABLE IF NOT EXISTS search_pages(run_id INTEGER NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE, domain TEXT NOT NULL, page INTEGER NOT NULL, received REAL NOT NULL, payload TEXT, result_count INTEGER NOT NULL, warnings INTEGER NOT NULL, fingerprint TEXT NOT NULL DEFAULT '', processed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,domain,page));
         """)
         target_columns={r["name"] for r in db.execute("PRAGMA table_info(search_targets)")}
-        for column,definition in (("retry_at","REAL NOT NULL DEFAULT 0"),("failures","INTEGER NOT NULL DEFAULT 0"),("last_error","TEXT NOT NULL DEFAULT ''")):
+        for column,definition in (("retry_at","REAL NOT NULL DEFAULT 0"),("failures","INTEGER NOT NULL DEFAULT 0"),("last_error","TEXT NOT NULL DEFAULT ''"),("deferred","INTEGER NOT NULL DEFAULT 0"),("stats_json","TEXT NOT NULL DEFAULT '{}'")):
             if column not in target_columns: db.execute(f"ALTER TABLE search_targets ADD COLUMN {column} {definition}")
+        if "resume_next" not in {r["name"] for r in db.execute("PRAGMA table_info(checkpoints)")}:
+            db.execute("ALTER TABLE checkpoints ADD COLUMN resume_next INTEGER NOT NULL DEFAULT 0")
         if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
             db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
         media_columns={r["name"] for r in db.execute("PRAGMA table_info(media)")}
@@ -193,6 +196,12 @@ def initialize(path):
         for k,v in DEFAULTS.items():
             db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v,ensure_ascii=False)))
         db.execute("INSERT OR IGNORE INTO settings VALUES('next_auto_at',?)",(json.dumps(time.time()+DEFAULTS["auto_hours"]*3600),))
+        if not db.execute("SELECT 1 FROM settings WHERE key='six_hour_cycle_v1'").fetchone():
+            # Explicitly activate the requested cycle on existing installs once.
+            for key,value in (("auto_search",True),("auto_hours",6),("next_auto_at",time.time())):
+                db.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(value),key))
+            db.execute("INSERT INTO settings VALUES('six_hour_cycle_v1','true')")
+            log(db,"system","Agendamento ativado: busca e verificação a cada 6 horas; primeira execução disponível imediatamente.")
         if not db.execute("SELECT 1 FROM settings WHERE key='classification_v1'").fetchone():
             for item in db.execute("SELECT id FROM media WHERE state!='nonmedia'").fetchall(): update_classification(db,item["id"])
             db.execute("INSERT INTO settings VALUES('classification_v1','true')")
@@ -516,7 +525,7 @@ def begin_search(db):
     for seq,domain in enumerate(domains[cursor:]+domains[:cursor]):
         db.execute("INSERT OR IGNORE INTO checkpoints(domain) VALUES(?)",(domain,))
         row=db.execute("SELECT * FROM checkpoints WHERE domain=?",(domain,)).fetchone()
-        page,empty=(1,0) if row["done"] or cfg["pages"] or cfg["time_range"] else (row["page"],row["empty"])
+        page,empty=(row["page"],row["empty"]) if row["resume_next"] else (1,0) if row["done"] or cfg["pages"] or cfg["time_range"] else (row["page"],row["empty"])
         db.execute("INSERT INTO search_targets(run_id,domain,seq,next_page,empty) VALUES(?,?,?,?,?)",(rid,domain,seq,page,empty))
         db.execute("UPDATE checkpoints SET page=?,empty=?,done=0 WHERE domain=?",(page,empty,domain))
     log(db,"search",f"Rodada {rid}: coleta iniciada.")
@@ -529,14 +538,66 @@ def next_search_target(db,rid,cfg,now=None):
 def pending_search_retry(db,rid):
     return db.execute("SELECT min(retry_at) FROM search_targets WHERE run_id=? AND done=0",(rid,)).fetchone()[0]
 
+def postpone_target(db,rid,target,reason,now):
+    """Finish this target for the current cycle, not the search itself."""
+    db.execute("UPDATE search_targets SET done=1,deferred=1,retry_at=0,last_error=? WHERE run_id=? AND domain=?",
+               (reason,rid,target["domain"]))
+    db.execute("UPDATE checkpoints SET resume_next=1,done=0,page=? WHERE domain=?",(target["next_page"],target["domain"]))
+    db.execute("UPDATE search_runs SET updated=? WHERE id=?",(now,rid))
+
 def defer_search_target(db,rid,target,reason,now=None):
     now=time.time() if now is None else now
     failures=target["failures"]+1
+    db.execute("UPDATE search_targets SET failures=?,last_error=? WHERE run_id=? AND domain=?",
+               (failures,reason,rid,target["domain"]))
+    if failures>=3:
+        postpone_target(db,rid,target,reason,now)
+        return None
     retry_at=now+min(900,60*2**min(failures-1,4))
-    db.execute("UPDATE search_targets SET retry_at=?,failures=?,last_error=? WHERE run_id=? AND domain=?",
-               (retry_at,failures,reason,rid,target["domain"]))
+    db.execute("UPDATE search_targets SET retry_at=? WHERE run_id=? AND domain=?",(retry_at,rid,target["domain"]))
     db.execute("UPDATE search_runs SET updated=? WHERE id=?",(now,rid))
     return retry_at
+
+def relevant_search_url(row,domain):
+    """Measure useful candidate paths rather than unrelated or navigation URLs."""
+    if not isinstance(row,dict): return ""
+    url=normalize_url(row.get("url"))
+    if not url or not search_domain_match(split_target(domain)[0],urllib.parse.urlsplit(url).hostname): return ""
+    if generic_provider_url(url) or non_media_extension(url): return ""
+    if BLOCK_SIGNAL.search(str(row.get("title",""))+" "+str(row.get("content",""))): return ""
+    return url
+
+def record_engine_stats(db,rid,domain,data):
+    hits={}
+    for row in data.get("results",[]):
+        if not isinstance(row,dict): continue
+        names=row.get("engines",[])
+        if not isinstance(names,list): names=[]
+        names=names+[row.get("engine")]
+        for name in {n.strip()[:80] for n in names if isinstance(n,str) and n.strip()}:
+            entry=hits.setdefault(name,[0,0,0]);entry[0]+=1
+            if relevant_search_url(row,domain): entry[1]+=1
+    for warning in engine_warnings(data.get("unresponsive_engines")):
+        hits.setdefault(warning["engine"],[0,0,0])[2]=1
+    for name,(total,relevant,warnings) in hits.items():
+        db.execute("""INSERT INTO search_engine_stats(run_id,engine,hits,relevant,pages,warnings) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(run_id,engine) DO UPDATE SET hits=hits+excluded.hits,relevant=relevant+excluded.relevant,pages=pages+excluded.pages,warnings=warnings+excluded.warnings""",
+                   (rid,name,total,relevant,int(total>0),warnings))
+
+def discovery_quality(db):
+    run=db.execute("SELECT id FROM search_runs ORDER BY id DESC LIMIT 1").fetchone()
+    if not run: return {"engines":[],"providers":[]}
+    rid=run["id"]
+    engines=[dict(r) for r in db.execute("SELECT engine,hits,relevant,pages,warnings FROM search_engine_stats WHERE run_id=? ORDER BY relevant DESC,hits DESC,engine",(rid,))]
+    grouped={}
+    for t in db.execute("SELECT domain,collected,deferred,stats_json FROM search_targets WHERE run_id=?",(rid,)):
+        provider=HOSTS.get(split_target(t["domain"])[0].split("/",1)[0],"Outro")
+        item=grouped.setdefault(provider,{"provider":provider,"pages":0,"raw":0,"eligible":0,"triage":0,"duplicates":0,"discarded":0,"deferred":0})
+        item["pages"]+=t["collected"];item["deferred"]+=t["deferred"]
+        counts=json.loads(t["stats_json"])
+        for key in ("raw","eligible","triage","duplicates"): item[key]+=counts.get(key,0)
+        item["discarded"]+=sum(counts.get(k,0) for k in ("blocked","invalid","unqualified"))
+    return {"engines":engines,"providers":sorted(grouped.values(),key=lambda row:(-row["eligible"]-row["triage"],row["provider"]))}
 
 def save_search_page(db,rid,target,data,cfg):
     """Persist one response and advance its position in the same durable transaction."""
@@ -548,7 +609,8 @@ def save_search_page(db,rid,target,data,cfg):
     metadata=[{k:v[:limit] for k,limit in fields.items() if isinstance((v:=row.get(k)),str) and (k not in ("url","thumbnail","thumbnail_url") or len(v)<=limit)}
               for row in rows if isinstance(row,dict)]
     # Detect empty or repeated result sets without classifying or indexing links.
-    urls=sorted({row["url"] for row in metadata if row.get("url")})
+    urls=sorted({url for row in metadata if (url:=relevant_search_url(row,domain))})
+    record_engine_stats(db,rid,domain,data)
     fingerprint=hashlib.sha256(json.dumps(urls).encode()).hexdigest()
     repeated=db.execute("SELECT 1 FROM search_pages WHERE run_id=? AND domain=? AND fingerprint=? LIMIT 1",(rid,domain,fingerprint)).fetchone() is not None
     now=time.time()
@@ -561,7 +623,7 @@ def save_search_page(db,rid,target,data,cfg):
     done=exhausted or (limit>0 and collected>=limit)
     db.execute("UPDATE search_targets SET next_page=?,collected=?,empty=?,done=?,retry_at=0,failures=0,last_error='' WHERE run_id=? AND domain=?",
                (page+1,collected,empty,int(done),rid,domain))
-    db.execute("UPDATE checkpoints SET page=?,empty=?,done=?,checked=? WHERE domain=?",
+    db.execute("UPDATE checkpoints SET page=?,empty=?,done=?,checked=?,resume_next=0 WHERE domain=?",
                (page+1,empty,int(done),now,domain))
     db.execute("UPDATE search_runs SET updated=? WHERE id=?",(now,rid))
     warning_count=f" · {len(failures)} aviso"+("s" if len(failures)!=1 else "") if failures else ""
@@ -580,6 +642,10 @@ def process_search_page(db,rid):
     payload=json.loads(row["payload"])
     counts=record_results(db,split_target(row["domain"])[0],payload)
     counts["invalid"]+=max(0,row["result_count"]-len(payload))
+    counts["raw"]=row["result_count"]
+    target_stats=json.loads(db.execute("SELECT stats_json FROM search_targets WHERE run_id=? AND domain=?",(rid,row["domain"])).fetchone()[0])
+    for key,value in counts.items(): target_stats[key]=target_stats.get(key,0)+value
+    db.execute("UPDATE search_targets SET stats_json=? WHERE run_id=? AND domain=?",(json.dumps(target_stats),rid,row["domain"]))
     db.execute("UPDATE search_pages SET processed=1,payload=NULL WHERE run_id=? AND domain=? AND page=?",(rid,row["domain"],row["page"]))
     stats=json.loads(run["stats_json"])
     for key,value in counts.items(): stats[key]=stats.get(key,0)+value
@@ -592,7 +658,8 @@ def search_history(db):
         (SELECT count(*) FROM search_pages p WHERE p.run_id=r.id) AS pages,
         (SELECT coalesce(sum(result_count),0) FROM search_pages p WHERE p.run_id=r.id) AS results,
         (SELECT count(*) FROM search_pages p WHERE p.run_id=r.id AND p.processed=1) AS processed,
-        (SELECT count(*) FROM search_targets t WHERE t.run_id=r.id AND t.done=1) AS domains_done,
+        (SELECT count(*) FROM search_targets t WHERE t.run_id=r.id AND t.done=1 AND t.deferred=0) AS domains_done,
+        (SELECT count(*) FROM search_targets t WHERE t.run_id=r.id AND t.deferred=1) AS domains_deferred,
         (SELECT count(*) FROM search_targets t WHERE t.run_id=r.id) AS domains_total
         FROM search_runs r ORDER BY r.id DESC LIMIT 10""")]
     for row in rows: row["stats"]=json.loads(row.pop("stats_json"))
@@ -601,7 +668,28 @@ def search_history(db):
 def finish_search(db,rid):
     db.execute("UPDATE search_runs SET phase='complete',updated=? WHERE id=?",(time.time(),rid))
     db.execute("DELETE FROM search_runs WHERE phase='complete' AND id NOT IN (SELECT id FROM search_runs WHERE phase='complete' ORDER BY id DESC LIMIT 10)")
-    log(db,"search","Rodada concluída.")
+    deferred=db.execute("SELECT count(*) FROM search_targets WHERE run_id=? AND deferred=1",(rid,)).fetchone()[0]
+    log(db,"search",f"Rodada concluída com {deferred} consultas adiadas para o próximo ciclo." if deferred else "Rodada concluída.")
+
+def available_guard_engines(info,config,now=None):
+    """Select only currently enabled general engines from the Guard allowlist.
+    The Guard itself remains authoritative for rate limits and suspensions.
+    """
+    now=time.time() if now is None else now
+    allowed=set(n for n in info.get("allowed",[]) if isinstance(n,str))
+    states={r.get("name"):r for r in info.get("providers",[]) if isinstance(r,dict)}
+    interval=info.get("interval_seconds",15)
+    if not isinstance(interval,(int,float)): interval=15
+    selected=[]; families=set()
+    for item in config.get("engines",[]):
+        if not isinstance(item,dict): continue
+        name=item.get("name")
+        if not isinstance(name,str) or name not in allowed or not item.get("enabled") or "general" not in item.get("categories",[]): continue
+        family=next((p for p in ("google","bing","brave","yandex","yahoo","duckduckgo","qwant","startpage","naver","360search","mwmbl") if name==p or name.startswith(p+" ") or name.startswith(p+".")),name)
+        state=states.get(family,{})
+        if family in families or state.get("blocked_until",0)>now or now-state.get("last_start",0)<interval: continue
+        selected.append(name);families.add(family)
+    return selected
 
 def guard_search(cfg,domain,page):
     domain,profile=split_target(domain)
@@ -617,7 +705,22 @@ def guard_search(cfg,domain,page):
         if status.status!=200 or len(raw)>500_000: raise RuntimeError("Guard indisponível")
         info=json.loads(raw)
         if not isinstance(info.get("allowed"),list) or not isinstance(info.get("providers"),list): raise RuntimeError("A porta não corresponde ao Guard")
+        hold=info.get("safety_hold")
+        if isinstance(hold,dict) and isinstance(hold.get("until"),(int,float)) and hold["until"]>time.time():
+            return {"results":[],"unresponsive_engines":[["guard","safety hold"]],"guard_hold_until":hold["until"]}
         conn.close()
+        if cfg.get("_retry_available_engines"):
+            conn.request("GET","/config")
+            response=conn.getresponse()
+            raw=response.read(500_001)
+            if response.status!=200 or len(raw)>500_000: raise RuntimeError("Configuração do Guard indisponível")
+            config=json.loads(raw)
+            if not isinstance(config,dict) or not isinstance(config.get("engines"),list): raise RuntimeError("Configuração do Guard inválida")
+            selected=available_guard_engines(info,config)
+            if not selected:
+                return {"results":[],"unresponsive_engines":[["guard","no eligible general engines"]]}
+            params["engines"]=",".join(selected)
+            conn.close()
         conn.request("GET","/search?"+urllib.parse.urlencode(params))
         resp=conn.getresponse()
         raw=resp.read(4_000_001)
@@ -635,7 +738,7 @@ def engine_warnings(value):
         "captcha":"CAPTCHA", "parsing error":"Erro ao interpretar resposta",
         "unexpected crash":"Falha interna do buscador", "http error":"Erro HTTP",
         "ssl error: certificate validation has failed":"Certificado SSL inválido",
-        "busy":"Ocupado", "unavailable":"Indisponível",
+        "busy":"Ocupado", "unavailable":"Indisponível", "no eligible general engines":"Nenhum buscador geral liberado",
     }
     if not isinstance(value,(list,tuple)): return []
     warnings=[]
@@ -744,7 +847,7 @@ class ViewerHead(HTMLParser):
         if self.in_head and self.in_title and sum(map(len,self.title))<500:
             self.title.append(data[:500])
 
-def viewer_hints(raw,include_thumbnail=False):
+def viewer_hints(raw,include_thumbnail=False,provider="Google Drive"):
     parser=ViewerHead()
     parser.feed(raw.decode("utf-8",errors="replace"))
     parser.close()
@@ -752,13 +855,13 @@ def viewer_hints(raw,include_thumbnail=False):
     def result(name,kind): return (name,kind,thumbnail) if include_thumbnail else (name,kind)
     names=[]
     for value in (parser.meta.get("og:title",""),parser.meta.get("twitter:title",""),"".join(parser.title)):
-        name=re.sub(r"\s*[-–|]\s*Google Drive\s*$","",value,flags=re.I)
+        name=re.sub(r"\s*[-–|]\s*"+re.escape(provider)+r"\s*$","",value,flags=re.I)
         name=" ".join(name.split())[:300]
         if name: names.append(name)
     for name in names:
-        if re.search(r"\.(?:jpg|jpeg|png|webp|gif|avif|bmp|tiff?|heic|heif)$",name,re.I):
+        if re.search(IMAGE_EXT,name,re.I):
             return result(name,"image")
-        if re.search(r"\.(?:mp4|m4v|webm|mov|mkv|avi|mpeg|mpg|3gp)$",name,re.I):
+        if re.search(VIDEO_EXT,name,re.I):
             return result(name,"video")
     if parser.meta.get("og:type","").lower().startswith("video") and parser.meta.get("og:video:type","").lower().startswith("video/"):
         return result(names[0] if names else "","video")
@@ -812,6 +915,57 @@ def google_viewer_metadata(url,timeout):
             "video":"Título ou metadados HTML sugerem vídeo; tipo não confirmado."}.get(kind,"Página acessível; tipo não identificado.")
     return {"state":"pending","kind":kind,"detail":detail,"metadata_source":"Google Drive (HTML)","metadata_name":name,"metadata_mime":"","metadata_size":None,"thumbnail":thumb,"head_checked":True}
 
+# Only known file/share viewer routes: no downloads, folder traversal, or redirects.
+HTML_VIEWERS={
+    "MediaFire":r"/file/[A-Za-z0-9_-]+(?:/[^/]+){0,2}/?",
+    "Dropbox":r"/(?:s/[A-Za-z0-9_-]+|scl/fi/[A-Za-z0-9_-]+)(?:/[^/]+)?/?",
+    "4shared":r"/(?:photo|video|file)/[A-Za-z0-9_-]+(?:/[^/]+)?/?",
+    "Box":r"/s/[A-Za-z0-9_-]+/?",
+    "GoFile":r"/d/[A-Za-z0-9_-]+/?",
+}
+
+def read_share_viewer(url,timeout):
+    u=urllib.parse.urlsplit(url)
+    provider=HOSTS.get(u.hostname)
+    pattern=HTML_VIEWERS.get(provider)
+    if not normalize_url(url) or not pattern or not re.fullmatch(pattern,u.path):
+        raise ValueError("Rota de visualização não reconhecida")
+    # Keep only the explicitly supplied Dropbox viewing key, never raw/download flags.
+    params=urllib.parse.parse_qs(u.query)
+    key=params.get("rlkey",[""])[0]
+    query=urllib.parse.urlencode({"rlkey":key}) if provider=="Dropbox" and re.fullmatch(r"[A-Za-z0-9_-]{1,150}",key) else ""
+    conn=http.client.HTTPSConnection(u.hostname,443,timeout=timeout)
+    try:
+        conn.request("GET",u.path+("?" + query if query else ""),headers={"Accept":"text/html, application/xhtml+xml","User-Agent":"SpiderPics/0.1 (viewer metadata)"})
+        response=conn.getresponse()
+        if response.status!=200:
+            retry=retry_after_seconds(response.getheader("Retry-After"))
+            return response.status,{"retry_after":retry} if retry else None
+        mime=(response.getheader("Content-Type") or "").split(";",1)[0].strip().lower()
+        if mime not in ("text/html","application/xhtml+xml") or "attachment" in (response.getheader("Content-Disposition") or "").lower():
+            return 200,None
+        return 200,viewer_hints(response.read(MAX_HTML_BYTES),include_thumbnail=True,provider=provider)
+    finally: conn.close()
+
+def share_viewer_metadata(url,timeout,provider):
+    u=urllib.parse.urlsplit(url)
+    if not re.fullmatch(HTML_VIEWERS[provider],u.path): return None
+    state,detail=validate_link(url,timeout)
+    if state in ("available","nonmedia"):
+        data=metadata_value("HTTP HEAD","",detail,None);data.update(state=state,detail=detail)
+        return data
+    if state!="pending" or detail!="Página HTML acessível; tipo de mídia não confirmado":
+        return {"state":state,"kind":None,"detail":detail,"metadata_source":"HTTP HEAD"}
+    status,hints=read_share_viewer(url,timeout)
+    source=provider+" (HTML)"
+    if status!=200: return metadata_error(source,status,(hints or {}).get("retry_after",0))
+    if not hints: return {"state":"pending","kind":None,"detail":"Página de visualização não confirmada.","metadata_source":source}
+    name,kind,thumb=hints
+    if kind=="unknown" and re.search(r"sign[ -]?in|fazer login|acesso negado|access denied|captcha|too many requests",name,re.I):
+        return {"state":"pending","kind":None,"detail":"Acesso ou autenticação exigida pela página.","metadata_source":source,"blocked":"access"}
+    return {"state":"pending","kind":kind,"detail":"Metadados HTML sugerem foto/vídeo; tipo não confirmado." if kind in ("image","video") else "Página acessível; tipo não identificado.",
+            "metadata_source":source,"metadata_name":name,"metadata_mime":"","metadata_size":None,"thumbnail":normalize_thumbnail(thumb,url) if kind in ("image","video") else "","head_checked":True}
+
 def provider_metadata(url,timeout):
     """Retrieve only metadata for one eligible link. None means use HEAD fallback."""
     if normalize_url(url) is None: raise ValueError("Link inválido")
@@ -820,6 +974,8 @@ def provider_metadata(url,timeout):
     try:
         if provider=="Google Drive":
             return google_viewer_metadata(url,timeout)
+        if provider in HTML_VIEWERS:
+            return share_viewer_metadata(url,timeout,provider)
         if provider=="Pixeldrain":
             match=re.fullmatch(r"/(?:u|api/file)/([A-Za-z0-9]{1,32})/?",u.path)
             if not match: return None
@@ -984,7 +1140,7 @@ def next_validation_item(db,cfg,now=None):
         WHERE state IN ('awaiting','approved','pending','available')
         AND (checked IS NULL OR checked<=? - CASE WHEN state='available' THEN ? ELSE ? END)
         AND NOT EXISTS (SELECT 1 FROM validation_blocks b WHERE b.provider=m.provider AND b.until>?)
-        ORDER BY CASE WHEN state='awaiting' THEN 0 ELSE 1 END,checked IS NOT NULL,checked,id LIMIT 1""",
+        ORDER BY CASE WHEN state='awaiting' THEN 0 ELSE 1 END,checked IS NOT NULL,CASE WHEN kind IN ('image','video') THEN 0 ELSE 1 END,checked,id LIMIT 1""",
         (now,cfg["recheck_days"]*86400,cfg["retry_hours"]*3600,now)).fetchone()
 
 def validation_queue(db,cfg,now=None):
