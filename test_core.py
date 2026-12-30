@@ -172,20 +172,50 @@ class Tests(unittest.TestCase):
             row=db.execute("SELECT * FROM media WHERE id=?",(mid,)).fetchone()
             self.assertEqual((result["state"],row["kind"],row["metadata_size"],row["metadata_mime"]),("available","image",321,"image/png"))
             self.assertEqual(core.preview_url(row),"https://pixeldrain.com/api/file/abc123/thumbnail")
-    def test_google_drive_optional_key_and_metadata(self):
+    def test_google_drive_html_without_credentials(self):
         url="https://drive.google.com/file/d/example/view?resourcekey=abc"
-        with patch.dict(core.os.environ,{"SPIDERPICS_GOOGLE_API_KEY":""}):
-            self.assertIsNone(core.provider_metadata(url,5))
-        with patch.dict(core.os.environ,{"SPIDERPICS_GOOGLE_API_KEY":"test-key"}),patch.object(core,"metadata_json",return_value=(200,{"id":"example","name":"video.mp4","mimeType":"video/mp4","size":"500","thumbnailLink":"https://lh3.googleusercontent.com/test"})) as api:
+        with patch.object(core,"validate_link",return_value=("pending","Página HTML acessível; tipo de mídia não confirmado")),patch.object(core,"read_drive_viewer",return_value=(200,("video.mp4","video"))) as html,patch.object(core,"metadata_json") as api:
             data=core.provider_metadata(url,5)
-            host,path,timeout,headers=api.call_args.args
-            self.assertEqual(host,"www.googleapis.com")
-            self.assertNotIn("test-key",path)
-            self.assertEqual(headers["X-Goog-Api-Key"],"test-key")
-            self.assertEqual(headers["X-Goog-Drive-Resource-Keys"],"example/abc")
-            self.assertEqual(data["kind"],"video")
-            self.assertEqual(data["metadata_size"],500)
-            self.assertEqual(data["thumbnail"],"https://lh3.googleusercontent.com/test")
+            html.assert_called_once_with(url,5)
+            api.assert_not_called()
+            self.assertEqual((data["kind"],data["state"],data["metadata_mime"]),("video","pending",""))
+        with patch.object(core,"validate_link",return_value=("pending","HTTP 403; acesso não confirmado")),patch.object(core,"read_drive_viewer") as html:
+            self.assertEqual(core.provider_metadata(url,5)["state"],"pending")
+            html.assert_not_called()
+    def test_html_title_is_a_hint_not_a_blacklist(self):
+        html=b'<html><head><title>report.pdf - Google Drive</title><meta property="og:image" content="logo.png"></head><body><img src="photo.jpg"></body></html>'
+        self.assertEqual(core.viewer_hints(html),("report.pdf","unknown"))
+        self.assertEqual(core.viewer_hints(b'<head><meta property="og:title" content="photo.jpg"><title>Google Drive</title></head>'),("photo.jpg","image"))
+        self.assertEqual(core.viewer_hints(b'<head><meta property="og:title" content="film.mp4 - Google Drive"></head>'),("film.mp4","video"))
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://drive.google.com/file/d/test/view","Link","unknown",True)
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            with patch.object(core,"validate_link",return_value=("pending","Página HTML acessível; tipo de mídia não confirmado")) as head,patch.object(core,"read_drive_viewer",return_value=(200,("report.pdf","unknown"))):
+                self.assertEqual(core.validate_approved(db,mid,5)["state"],"pending")
+                head.assert_called_once()
+            self.assertEqual(db.execute("SELECT count(*) FROM non_media").fetchone()[0],0)
+    def test_drive_viewer_transport_only_reads_bounded_html(self):
+        class Resp:
+            status=200
+            def __init__(self,typ): self.typ=typ
+            def getheader(self,name): return self.typ if name=="Content-Type" else ""
+            def read(self,limit): self.limit=limit;return b"<head><title>photo.jpg - Google Drive</title></head>"
+        for typ in ("text/html; charset=UTF-8","video/mp4"):
+            response=Resp(typ)
+            with patch.object(core.http.client,"HTTPSConnection") as conn:
+                conn.return_value.getresponse.return_value=response
+                status,data=core.read_drive_viewer("https://drive.google.com/file/d/test/view?resourcekey=abc&export=download",5)
+                self.assertEqual(status,200)
+                args=conn.return_value.request.call_args
+                self.assertEqual(args.args[:2],("GET","/file/d/test/view?resourcekey=abc"))
+                self.assertNotIn("Cookie",args.kwargs["headers"])
+                self.assertNotIn("Authorization",args.kwargs["headers"])
+                if typ.startswith("text/html"):
+                    self.assertEqual(data,("photo.jpg","image"))
+                    self.assertEqual(response.limit,core.MAX_HTML_BYTES)
+                else:
+                    self.assertIsNone(data)
+                    self.assertFalse(hasattr(response,"limit"))
     def test_pcloud_folder_and_yandex_nonmedia(self):
         with core.db_open(self.path) as db:
             core.add_manual(db,"https://e.pcloud.link/publink/show?code=abc","Link","unknown",True)
@@ -420,6 +450,51 @@ class Tests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM search_pages").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT next_page FROM search_targets").fetchone()[0],1)
 
+    def test_validation_worker_skips_blocked_provider_and_keeps_search_clock(self):
+        with core.db_open(self.path) as db:
+            for url in ("https://drive.google.com/file/d/x","https://drive.google.com/file/d/y","https://pixeldrain.com/u/abc"):
+                core.add_manual(db,url,"Link","unknown",True)
+            cfg=core.get_settings(db)
+            self.assertEqual(cfg["validation_block_hours"],24)
+        clock=[100000.0]
+        calls=[]
+        def probe(url,timeout):
+            calls.append(url)
+            if "drive.google.com" in url: return "pending","HTTP 403; acesso não confirmado"
+            return "available","image/png"
+        def wait(seconds):
+            clock[0]+=seconds+0.1
+            return False
+        app.VALIDATION_STOP.clear()
+        app.set_validation_job(running=True,checked=0)
+        with patch.object(app,"DB",self.path),patch.object(core,"provider_metadata",return_value=None),patch.object(core,"validate_link",side_effect=probe),patch.object(core.time,"time",side_effect=lambda:clock[0]),patch.object(app.VALIDATION_STOP,"wait",side_effect=wait),patch.object(core.random,"randint",return_value=35):
+            app.run_validation()
+            self.assertEqual(len(calls),2)
+            self.assertIn("drive.google.com/file/d/x",calls[0])
+            self.assertIn("pixeldrain.com",calls[1])
+            self.assertFalse(app.VALIDATION_JOB["running"])
+            self.assertEqual(app.VALIDATION_JOB["checked"],2)
+            with core.db_open(self.path) as db:
+                self.assertTrue(core.validation_block(db,"Google Drive"))
+                self.assertEqual(core.search_cooldown(db),(0,0))
+                self.assertEqual(core.validation_deadline(db)[1],35)
+                self.assertIsNone(core.next_validation_item(db,cfg))
+            core.initialize(self.path)
+            with core.db_open(self.path) as db: self.assertTrue(core.validation_block(db,"Google Drive"))
+    def test_validation_retry_after_and_manual_block(self):
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://pixeldrain.com/u/x","Link","unknown",True)
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            cfg=core.get_settings(db)
+            with patch.object(core.time,"time",return_value=100000):
+                until=core.record_validation_block(db,"Pixeldrain",{"detail":"HTTP 429; Retry-After: 7200s"},cfg)
+            self.assertEqual(until,107200)
+        with patch.object(app,"DB",self.path),patch.object(core.time,"time",return_value=100001),patch.object(core,"validate_approved") as probe:
+            with self.assertRaises(ValueError): app.validate_one(mid)
+            probe.assert_not_called()
+        with core.db_open(self.path) as db:
+            self.assertIsNone(core.next_validation_item(db,cfg,now=107199))
+            self.assertIsNotNone(core.next_validation_item(db,cfg,now=107201))
     def test_unavailable_engines_preserve_checkpoint(self):
         with core.db_open(self.path) as db:
             core.save_settings(db,{"domains":["drive.google.com"],"pages":1})

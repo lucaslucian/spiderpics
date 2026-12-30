@@ -4,11 +4,12 @@ import http.client
 import json
 import re
 import random
-import os
+from email.utils import parsedate_to_datetime
 import sqlite3
 import time
 import urllib.parse
 from pathlib import Path
+from html.parser import HTMLParser
 
 PROVIDERS = {
     "Google Drive": ["drive.google.com"],
@@ -35,7 +36,7 @@ DEFAULTS = {
     "interval_min": 30, "interval_max": 40, "timeout": 35, "pages": 0, "empty_pages": 2,
     "language": "all", "time_range": "", "guard_port": 8890,
     "domains": SEARCH_DOMAINS.copy(), "terms": "",
-    "validation_timeout": 20, "recheck_days": 7, "retry_hours": 24,
+    "validation_timeout": 20, "recheck_days": 7, "retry_hours": 24, "validation_block_hours":24, "validation_rate_hours":1,
 }
 IMAGE_EXT = r"\.(?:jpg|jpeg|png|webp|gif|avif|bmp|tiff?)(?:$|[\s?#])"
 NON_MEDIA_EXT = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|odt|ods|odp|rtf|txt|csv|tsv|epub|mobi|zip|rar|7z|tar|gz|bz2|xz|exe|msi|apk|iso|dmg|deb|rpm|mp3|wav|flac|aac|m4a|opus)$",re.I)
@@ -63,7 +64,9 @@ def initialize(path):
         CREATE TABLE IF NOT EXISTS checkpoints(domain TEXT PRIMARY KEY,page INTEGER NOT NULL DEFAULT 1,empty INTEGER NOT NULL DEFAULT 0,checked REAL,done INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS seen(domain TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(domain,digest));
         CREATE TABLE IF NOT EXISTS non_media(digest TEXT PRIMARY KEY,provider TEXT NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS validation_blocks(provider TEXT PRIMARY KEY,until REAL NOT NULL,reason TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY,url TEXT NOT NULL UNIQUE,domain TEXT NOT NULL,provider TEXT NOT NULL,title TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,checked REAL,detail TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS media_validation_idx ON media(state,checked,provider);
         CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,ts REAL NOT NULL,kind TEXT NOT NULL,message TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS search_runs(id INTEGER PRIMARY KEY, phase TEXT NOT NULL, config TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS search_targets(run_id INTEGER NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE, domain TEXT NOT NULL, seq INTEGER NOT NULL, next_page INTEGER NOT NULL, collected INTEGER NOT NULL DEFAULT 0, empty INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,domain));
@@ -95,7 +98,7 @@ def get_settings(db):
 
 def save_settings(db, incoming):
     out={}
-    bounds={"interval_min":(15,3600),"interval_max":(15,3600),"timeout":(5,35),"pages":(0,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168)}
+    bounds={"interval_min":(15,3600),"interval_max":(15,3600),"timeout":(5,35),"pages":(0,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168),"validation_block_hours":(1,168),"validation_rate_hours":(1,168)}
     for k,(lo,hi) in bounds.items():
         v=incoming.get(k,DEFAULTS[k])
         if type(v) is not int or not lo<=v<=hi: raise ValueError(f"{k}: informe {lo}–{hi}")
@@ -396,16 +399,18 @@ def log(db,kind,msg,warnings=None):
     db.execute("DELETE FROM activity WHERE id NOT IN (SELECT id FROM activity ORDER BY id DESC LIMIT 500)")
 
 # Metadata APIs only. Never request a download endpoint, follow redirects, or open child items.
-METADATA_HOSTS={"www.googleapis.com","pixeldrain.com","api.pcloud.com","eapi.pcloud.com","cloud-api.yandex.net"}
+METADATA_HOSTS={"pixeldrain.com","api.pcloud.com","eapi.pcloud.com","cloud-api.yandex.net"}
 MAX_METADATA_BYTES=128*1024
 
-def metadata_json(host,path,timeout,headers=None):
+def metadata_json(host,path,timeout):
     if host not in METADATA_HOSTS: raise ValueError("Host de metadados inválido")
     conn=http.client.HTTPSConnection(host,443,timeout=timeout)
     try:
-        conn.request("GET",path,headers={"Accept":"application/json","User-Agent":"SpiderPics/0.1 (manual metadata)",**(headers or {})})
+        conn.request("GET",path,headers={"Accept":"application/json","User-Agent":"SpiderPics/0.1 (manual metadata)"})
         response=conn.getresponse()
-        if response.status!=200: return response.status,None
+        if response.status!=200:
+            wait=retry_after_seconds(response.getheader("Retry-After")) if response.status in (401,403,429,503) else 0
+            return response.status,{"retry_after":wait} if wait else None
         content=(response.getheader("Content-Type") or "").split(";",1)[0].strip().lower()
         if content not in ("application/json","text/json"): return 200,None
         raw=response.read(MAX_METADATA_BYTES+1)
@@ -436,8 +441,108 @@ def metadata_value(provider,name,mime,size,folder=False,thumbnail="",category=No
     else: state,detail="pending","Tipo não confirmado pelos metadados."
     return {"state":state,"kind":kind,"detail":detail,"metadata_source":provider,"metadata_name":name,"metadata_mime":mime,"metadata_size":size,"thumbnail":thumbnail}
 
-def metadata_error(provider,status):
-    return {"state":"pending","kind":None,"detail":f"{provider}: metadados indisponíveis (HTTP {status}).","metadata_source":provider}
+def retry_after_seconds(value):
+    try:
+        if not value: return 0
+        seconds=int(value) if str(value).isdigit() else int(parsedate_to_datetime(value).timestamp()-time.time())
+        return max(0,min(seconds,365*86400))
+    except (TypeError,ValueError,OverflowError): return 0
+
+def metadata_error(provider,status,retry_after=0):
+    return {"state":"pending","kind":None,"detail":f"{provider}: metadados indisponíveis (HTTP {status})."+(f" Retry-After: {retry_after}s." if retry_after else ""),"metadata_source":provider}
+
+MAX_HTML_BYTES=128*1024
+DRIVE_VIEWER=re.compile(r"/file/d/[A-Za-z0-9_-]{1,150}(?:/(?:view|preview))?/?")
+
+class ViewerHead(HTMLParser):
+    """Read ordinary document-head metadata; never execute scripts or inspect body."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.in_head=True
+        self.in_title=False
+        self.title=[]
+        self.meta={}
+    def handle_starttag(self,tag,attrs):
+        if tag=="body": self.in_head=False
+        if not self.in_head: return
+        if tag=="title": self.in_title=True
+        if tag=="meta":
+            values=dict(attrs)
+            key=(values.get("property") or values.get("name") or "").lower()
+            if key in ("og:title","twitter:title","og:type","og:video:type"):
+                value=values.get("content") or ""
+                if value and key not in self.meta: self.meta[key]=value[:300]
+    def handle_endtag(self,tag):
+        if tag=="title": self.in_title=False
+        if tag=="head": self.in_head=False
+    def handle_data(self,data):
+        if self.in_head and self.in_title and sum(map(len,self.title))<500:
+            self.title.append(data[:500])
+
+def viewer_hints(raw):
+    parser=ViewerHead()
+    parser.feed(raw.decode("utf-8",errors="replace"))
+    parser.close()
+    names=[]
+    for value in (parser.meta.get("og:title",""),parser.meta.get("twitter:title",""),"".join(parser.title)):
+        name=re.sub(r"\s*[-–|]\s*Google Drive\s*$","",value,flags=re.I)
+        name=" ".join(name.split())[:300]
+        if name: names.append(name)
+    for name in names:
+        if re.search(r"\.(?:jpg|jpeg|png|webp|gif|avif|bmp|tiff?|heic|heif)$",name,re.I):
+            return name,"image"
+        if re.search(r"\.(?:mp4|m4v|webm|mov|mkv|avi|mpeg|mpg|3gp)$",name,re.I):
+            return name,"video"
+    if parser.meta.get("og:type","").lower().startswith("video") and parser.meta.get("og:video:type","").lower().startswith("video/"):
+        return names[0] if names else "","video"
+    return names[0] if names else "","unknown"
+
+def read_drive_viewer(url,timeout):
+    """Read a capped HTML head only, from a known file viewer, never a download path."""
+    u=urllib.parse.urlsplit(url)
+    if normalize_url(url) is None or u.hostname!="drive.google.com" or not DRIVE_VIEWER.fullmatch(u.path):
+        raise ValueError("Página de visualização inválida")
+    # Only retain the original supplied resource key if present; no download flags.
+    rk=urllib.parse.parse_qs(u.query).get("resourcekey",[""])[0]
+    path=u.path+("?" + urllib.parse.urlencode({"resourcekey":rk}) if re.fullmatch(r"[A-Za-z0-9_-]{1,150}",rk) else "")
+    conn=http.client.HTTPSConnection("drive.google.com",443,timeout=timeout)
+    try:
+        conn.request("GET",path,headers={"Accept":"text/html, application/xhtml+xml","User-Agent":"SpiderPics/0.1 (manual viewer metadata)"})
+        response=conn.getresponse()
+        content=(response.getheader("Content-Type") or "").split(";",1)[0].strip().lower()
+        disposition=(response.getheader("Content-Disposition") or "").lower()
+        if response.status!=200:
+            wait=retry_after_seconds(response.getheader("Retry-After")) if response.status in (401,403,429,503) else 0
+            return response.status,{"retry_after":wait} if wait else None
+        if content not in ("text/html","application/xhtml+xml") or "attachment" in disposition:
+            return response.status,None
+        raw=response.read(MAX_HTML_BYTES)
+        return 200,viewer_hints(raw)
+    finally: conn.close()
+
+def google_viewer_metadata(url,timeout):
+    u=urllib.parse.urlsplit(url)
+    if re.fullmatch(r"/drive/(?:u/[0-9]+/)?folders/[A-Za-z0-9_-]+/?",u.path):
+        return metadata_value("Google Drive (URL)","","",None,folder=True)
+    if not DRIVE_VIEWER.fullmatch(u.path): return None
+    state,detail=validate_link(url,timeout)
+    if state in ("available","nonmedia"):
+        data=metadata_value("HTTP HEAD","",detail,None)
+        data.update(state=state,detail=detail)
+        return data
+    if state!="pending" or detail!="Página HTML acessível; tipo de mídia não confirmado":
+        return {"state":state,"kind":None,"detail":detail,"metadata_source":"HTTP HEAD"}
+    status,hints=read_drive_viewer(url,timeout)
+    if status!=200: return metadata_error("Google Drive (HTML)",status,(hints or {}).get("retry_after",0))
+    if hints is None:
+        return {"state":"pending","kind":None,"detail":"Google Drive: página de visualização não confirmada.","metadata_source":"Google Drive (HTML)"}
+    name,kind=hints
+    if re.search(r"sign[ -]?in|fazer login|acesso negado|access denied|captcha|too many requests",name,re.I) and kind=="unknown":
+        return {"state":"pending","kind":None,"detail":"Google Drive: acesso ou autenticação exigida pela página.","metadata_source":"Google Drive (HTML)","blocked":"access"}
+    # A viewer title or video preview hint suggests a type; never confirms file bytes.
+    detail={"image":"Título ou metadados HTML sugerem foto; tipo não confirmado.",
+            "video":"Título ou metadados HTML sugerem vídeo; tipo não confirmado."}.get(kind,"Página acessível; tipo não identificado.")
+    return {"state":"pending","kind":kind,"detail":detail,"metadata_source":"Google Drive (HTML)","metadata_name":name,"metadata_mime":"","metadata_size":None,"thumbnail":"","head_checked":True}
 
 def provider_metadata(url,timeout):
     """Retrieve only metadata for one approved link. None means use HEAD fallback."""
@@ -446,41 +551,29 @@ def provider_metadata(url,timeout):
     provider=HOSTS[u.hostname]
     try:
         if provider=="Google Drive":
-            folder=re.fullmatch(r"/(?:drive/(?:u/[0-9]+/)?folders)/[A-Za-z0-9_-]+/?",u.path)
-            if folder: return metadata_value(provider,"","",None,folder=True)
-            # A standard API key can access eligible public files; no OAuth/session scraping.
-            key=os.getenv("SPIDERPICS_GOOGLE_API_KEY","").strip()
-            if not key: return None
-            match=re.fullmatch(r"/file/d/([A-Za-z0-9_-]{1,150})(?:/(?:view|preview|edit))?/?",u.path)
-            file_id=match.group(1) if match else (urllib.parse.parse_qs(u.query).get("id",[""])[0] if u.path in ("/open","/uc") else "")
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,150}",file_id): return None
-            headers={"X-Goog-Api-Key":key}
-            rk=urllib.parse.parse_qs(u.query).get("resourcekey",[""])[0]
-            if re.fullmatch(r"[A-Za-z0-9_-]{1,150}",rk):
-                headers["X-Goog-Drive-Resource-Keys"]=file_id+"/"+rk
-            fields="id,name,mimeType,size,thumbnailLink,trashed"
-            status,data=metadata_json("www.googleapis.com","/drive/v3/files/"+file_id+"?"+urllib.parse.urlencode({"fields":fields}),timeout,headers)
-            if status!=200: return metadata_error(provider,status)
-            if not data or data.get("id")!=file_id: return None
-            if data.get("trashed") is True: return metadata_error(provider,404)
-            return metadata_value(provider,data.get("name"),data.get("mimeType"),data.get("size"),thumbnail=normalize_thumbnail(data.get("thumbnailLink"),url))
+            return google_viewer_metadata(url,timeout)
         if provider=="Pixeldrain":
             match=re.fullmatch(r"/(?:u|api/file)/([A-Za-z0-9]{1,32})/?",u.path)
             if not match: return None
             file_id=match.group(1)
             status,data=metadata_json("pixeldrain.com","/api/file/"+file_id+"/info",timeout)
-            if status!=200: return metadata_error(provider,status)
+            if status!=200: return metadata_error(provider,status,(data or {}).get("retry_after",0))
             if not data or data.get("success") is not True or data.get("id")!=file_id: return None
             thumb="/file/"+file_id+"/thumbnail"
             preview="https://pixeldrain.com/api"+thumb if data.get("thumbnail_href")==thumb else ""
-            return metadata_value(provider,data.get("name"),data.get("mime_type"),data.get("size"),thumbnail=preview,restricted=bool(data.get("availability")) or data.get("can_download") is False)
+            result=metadata_value(provider,data.get("name"),data.get("mime_type"),data.get("size"),thumbnail=preview,restricted=bool(data.get("availability")) or data.get("can_download") is False)
+            availability=str(data.get("availability") or "").lower()
+            if re.search(r"rate.limit|captcha|required|hotlink|download.limit|transfer.limit|concurrent",availability):
+                result["detail"]="Pixeldrain: acesso limitado pelo provedor."
+                result["blocked"]="rate" if "limit" in availability else "access"
+            return result
         if provider=="pCloud":
             if u.path.rstrip("/")!="/publink/show": return None
             code=urllib.parse.parse_qs(u.query).get("code",[""])[0]
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,150}",code): return None
             host="eapi.pcloud.com" if u.hostname=="e.pcloud.link" else "api.pcloud.com"
             status,data=metadata_json(host,"/showpublink?"+urllib.parse.urlencode({"code":code}),timeout)
-            if status!=200: return metadata_error(provider,status)
+            if status!=200: return metadata_error(provider,status,(data or {}).get("retry_after",0))
             if not data: return None
             if data.get("result")!=0: return {"state":"pending","kind":None,"detail":"pCloud: metadados não disponíveis.","metadata_source":provider}
             item=data.get("metadata")
@@ -491,7 +584,7 @@ def provider_metadata(url,timeout):
             if not re.fullmatch(r"/(?:d|i)/[A-Za-z0-9_-]{1,150}/?",u.path): return None
             fields="name,mime_type,size,type"
             status,data=metadata_json("cloud-api.yandex.net","/v1/disk/public/resources?"+urllib.parse.urlencode({"public_key":url,"fields":fields,"limit":0}),timeout)
-            if status!=200: return metadata_error(provider,status)
+            if status!=200: return metadata_error(provider,status,(data or {}).get("retry_after",0))
             if not data or data.get("type") not in ("file","dir"): return None
             return metadata_value(provider,data.get("name"),data.get("mime_type"),data.get("size"),folder=data.get("type")=="dir")
     except (OSError,http.client.HTTPException,ValueError):
@@ -509,13 +602,16 @@ def validate_link(url,timeout):
     try:
         c.request("HEAD",u.path+("?" + u.query if u.query else ""),headers={"User-Agent":"SpiderPics/0.1 (manual link check)","Accept":"*/*"})
         r=c.getresponse()
-        code=r.status; content=(r.getheader("Content-Type") or "").split(";")[0].lower()
+        code=r.status; content=(r.getheader("Content-Type") or "").split(";")[0].strip().lower()
         if code in (404,410): return "unavailable",f"HTTP {code}"
-        if code in (401,403,429): return "pending",f"HTTP {code}; acesso não confirmado"
+        if code in (401,403,429,451,503):
+            wait=retry_after_seconds(r.getheader("Retry-After"))
+            return "pending",f"HTTP {code}; acesso não confirmado"+(f" · Retry-After: {wait}s" if wait else "")
         if 200<=code<300:
             if content.startswith(("image/","video/")): return "available",content
             if non_media_type(content): return "nonmedia",content
-            return "pending","Página acessível; tipo de mídia não confirmado"
+            if content in ("text/html","application/xhtml+xml"): return "pending","Página HTML acessível; tipo de mídia não confirmado"
+            return "pending","Tipo de mídia não confirmado"
         if 300<=code<400: return "pending","Redirecionamento; abra no provedor para verificar"
         return "pending",f"HTTP {code}; não confirmado"
     finally: c.close()
@@ -532,7 +628,7 @@ def validate_approved(db,mid,timeout):
         metadata=provider_metadata(row["url"],timeout)
         if metadata is not None:
             state,detail=metadata["state"],metadata["detail"]
-            if metadata.get("kind")=="unknown" and "metadata_name" in metadata:
+            if metadata.get("kind")=="unknown" and "metadata_name" in metadata and not metadata.get("head_checked"):
                 try:
                     fallback_state,fallback_detail=validate_link(row["url"],timeout)
                     if fallback_state in ("available","nonmedia"):
@@ -540,6 +636,8 @@ def validate_approved(db,mid,timeout):
                         metadata["kind"]=("image" if detail.startswith("image/") else "video") if state=="available" else "nonmedia"
                         metadata["metadata_mime"]=detail
                         metadata["metadata_source"]+=" + HTTP HEAD"
+                    elif re.search(r"HTTP (401|403|429|451|503)\b",fallback_detail):
+                        state,detail=fallback_state,fallback_detail
                 except (OSError,http.client.HTTPException,ValueError):
                     pass
         else:
@@ -567,4 +665,48 @@ def validate_approved(db,mid,timeout):
     if metadata and "metadata_name" not in metadata:
         db.execute("UPDATE media SET metadata_source=? WHERE id=? AND metadata_source='' ",(metadata["metadata_source"],mid))
     db.execute("UPDATE media SET state=?,checked=?,detail=? WHERE id=?",(state,time.time(),detail,mid))
-    return {"state":state,"detail":detail}
+    return {"state":state,"detail":detail,"blocked":metadata.get("blocked") if metadata else None}
+
+def validation_deadline(db):
+    cfg=get_settings(db)
+    return cfg.get("validation_next_at",0),cfg.get("validation_delay",0)
+
+def validation_timing(db,delay,deadline):
+    for key,value in (("validation_next_at",deadline),("validation_delay",delay)):
+        db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(key,json.dumps(value)))
+
+def begin_validation_attempt(db,cfg):
+    delay=random.randint(cfg["interval_min"],cfg["interval_max"])
+    # Some viewers require two metadata requests; allow their timeouts after an interruption.
+    validation_timing(db,delay,time.time()+2*cfg["validation_timeout"]+delay)
+    return delay
+
+def next_validation_item(db,cfg,now=None):
+    if now is None: now=time.time()
+    return db.execute("""SELECT id,provider,domain FROM media m
+        WHERE state IN ('approved','pending','available')
+        AND (checked IS NULL OR checked<=? - CASE WHEN state='available' THEN ? ELSE ? END)
+        AND NOT EXISTS (SELECT 1 FROM validation_blocks b WHERE b.provider=m.provider AND b.until>?)
+        ORDER BY checked IS NOT NULL,checked,id LIMIT 1""",
+        (now,cfg["recheck_days"]*86400,cfg["retry_hours"]*3600,now)).fetchone()
+
+def validation_block(db,provider,now=None):
+    return db.execute("SELECT * FROM validation_blocks WHERE provider=? AND until>?",(provider,time.time() if now is None else now)).fetchone()
+
+def record_validation_block(db,provider,result,cfg):
+    detail=result["detail"]
+    code=re.search(r"HTTP (401|403|429|451|503)\b",detail)
+    wait_match=re.search(r"Retry-After: (\d+)s",detail)
+    retry_after=int(wait_match.group(1)) if wait_match else 0
+    blocked=result.get("blocked")
+    if code and code.group(1)=="429": blocked="rate"
+    elif code and code.group(1) in ("401","403","451"): blocked="access"
+    elif code and code.group(1)=="503" and retry_after: blocked="rate"
+    if blocked not in ("rate","access"): return None
+    hours=cfg["validation_rate_hours"] if blocked=="rate" else cfg["validation_block_hours"]
+    until=time.time()+max(hours*3600,retry_after)
+    reason="Limite de requisições" if blocked=="rate" else "Acesso bloqueado"
+    db.execute("INSERT INTO validation_blocks VALUES(?,?,?) ON CONFLICT(provider) DO UPDATE SET until=max(until,excluded.until),reason=excluded.reason",(provider,until,reason))
+    row=validation_block(db,provider)
+    log(db,"warning",f"{provider}: {reason}; verificação suspensa.",warnings=[{"engine":provider,"reason":reason,"until":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(row["until"]))}])
+    return row["until"]

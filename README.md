@@ -31,13 +31,13 @@ O projeto não presume que um resultado indexado seja consentimento de publicaç
 
 ## Metadados
 
-Pixeldrain, pCloud e Yandex Disk usam as APIs de metadados de links acessíveis sem credencial local. O tratamento não percorre pastas; respostas de metadados são limitadas e informações de filhos são descartadas. Google Drive usa a API oficial quando uma chave própria está configurada, caso contrário permanece com HEAD. A API pode não dar acesso a todos os links. Para ativá-la, habilite Drive API em um projeto seu e coloque uma chave restrita à API em `/etc/spiderpics-metadata.env`, arquivo root com modo 0600:
+Pixeldrain, pCloud e Yandex Disk usam APIs de metadados sem conta, chave de API ou credencial local. Não há suporte a APIs autenticadas. Google Drive usa HTTP HEAD e, somente para páginas de visualização que retornem HTML, uma leitura limitada a 128 KiB do HTML para extrair título e metadados comuns. O título é um indício, não confirmação de MIME. Nenhum JavaScript é executado, nenhum recurso da página ou arquivo de mídia é solicitado, não há cookies, login ou redirecionamentos automáticos. Pastas não são expandidas e informações de filhos eventualmente retornadas pelas APIs são descartadas.
 
-```ini
-SPIDERPICS_GOOGLE_API_KEY=CHAVE_DO_SEU_PROJETO
-```
+O catálogo exibe nome, MIME, tamanho e origem dos metadados quando disponíveis. URLs de miniaturas são exibidas no navegador apenas quando compatíveis, sem proxy ou cache no servidor. Os adaptadores não iniciam consultas sozinhos: use Verificar em um link aprovado ou inicie manualmente o worker de verificação. Respostas de acesso negado ou limite de requisições mantêm o item pendente. As requisições ainda expõem o IP de saída do servidor ao provedor.
 
-Reinicie o serviço após configurar. Não inclua credenciais no repositório. O catálogo exibe nome, MIME, tamanho e origem dos metadados quando disponíveis. URLs de miniaturas são exibidas no navegador apenas quando compatíveis, sem proxy ou cache no servidor. Os adaptadores não iniciam consultas sozinhos: use Verificar em um link aprovado. Respostas de acesso negado ou limite de requisições mantêm o item pendente, sem tentar contornar o bloqueio.
+## Worker de verificação
+
+Na visão geral, **Iniciar verificação** inicia um worker independente da descoberta. Ele consulta somente itens aprovados e que chegaram ao prazo de verificação, um por vez, com o mesmo intervalo aleatório configurado para buscas, mas relógio independente. O intervalo é salvo antes da consulta e atualizado após a resposta. O worker ignora provedores suspensos e continua nos demais. Bloqueio de acesso (401/403/451 ou página explícita de login/CAPTCHA) suspende a verificação do provedor por 24 horas; limite de requisições (429) por 1 hora, ou pelo prazo maior anunciado em Retry-After. Os dois prazos são configuráveis. O bloqueio abrange aliases do mesmo provedor e também verificações individuais. Ao terminar os itens elegíveis, o worker para; não inicia sozinho após reiniciar o serviço. Retome manualmente. A descoberta via Guard mantém suas próprias regras.
 
 ## Atualizar
 
