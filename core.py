@@ -94,7 +94,7 @@ def initialize(path):
         if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
             db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
         media_columns={r["name"] for r in db.execute("PRAGMA table_info(media)")}
-        for column,definition in (("verification_result","TEXT NOT NULL DEFAULT ''"),("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER")):
+        for column,definition in (("access_authorized","INTEGER NOT NULL DEFAULT 0"),("verification_result","TEXT NOT NULL DEFAULT ''"),("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER")):
             if column not in media_columns: db.execute(f"ALTER TABLE media ADD COLUMN {column} {definition}")
         if "stats_json" not in {r["name"] for r in db.execute("PRAGMA table_info(search_runs)")}:
             db.execute("ALTER TABLE search_runs ADD COLUMN stats_json TEXT NOT NULL DEFAULT '{}'")
@@ -204,16 +204,36 @@ def normalize_thumbnail(value, media_url):
         return urllib.parse.urlunsplit(("https",u.hostname,u.path,u.query,""))
     except ValueError: return ""
 
+def media_access_allowed(row):
+    return row["state"] in ("approved","available","pending") or (row["state"]=="review" and bool(row["access_authorized"]))
+
 def preview_url(row):
-    """Return a link, never retrieve media bytes. Only render approved items."""
-    if row["state"] not in ("approved","available","pending") or row["kind"] not in ("image","video"): return ""
+    """Return a link without retrieving bytes; only after individual authorization."""
+    if not media_access_allowed(row) or row["kind"] not in ("image","video"): return ""
     url=row["url"]
     thumb=normalize_thumbnail(row["thumbnail_url"],url)
     if thumb: return thumb
     if row["kind"]=="image" and (re.search(IMAGE_EXT,urllib.parse.urlsplit(url).path,re.I)
-                                  or (row["state"]=="available" and (row["detail"].startswith("image/") or row["metadata_mime"].startswith("image/")))):
+                                  or ((row["state"]=="available" or row["verification_result"]=="available") and (row["detail"].startswith("image/") or row["metadata_mime"].startswith("image/")))):
         return normalize_thumbnail(url,url)
     return ""
+
+STREAM_IMAGE_TYPES={"image/jpeg","image/png","image/webp","image/gif","image/avif","image/bmp","image/tiff","image/heic","image/heif"}
+STREAM_VIDEO_TYPES={"video/mp4","video/webm","video/quicktime","video/mpeg","video/x-matroska","video/x-msvideo","video/ogg","video/3gpp"}
+MAX_STREAM_BYTES=128*1024*1024
+
+def stream_target(row,mode):
+    if not media_access_allowed(row): return ""
+    if mode=="preview": return preview_url(row)
+    if mode!="source" or row["kind"] not in ("image","video"): return ""
+    mime=row["metadata_mime"]
+    if mime in (STREAM_IMAGE_TYPES|STREAM_VIDEO_TYPES) or re.search(IMAGE_EXT if row["kind"]=="image" else VIDEO_EXT,urllib.parse.urlsplit(row["url"]).path,re.I):
+        return normalize_url(row["url"]) or ""
+    return ""
+
+def authorize_review_access(db,mid,authorized=False):
+    if authorized is not True: raise ValueError("Confirme que possui autorização para visualizar esta mídia.")
+    return db.execute("UPDATE media SET access_authorized=1 WHERE id=? AND state='review'",(mid,)).rowcount
 
 def search_domain_match(domain,host):
     domain=domain.split("/",1)[0]
@@ -336,12 +356,12 @@ def add_manual(db,url,title,kind,authorized,thumbnail=""):
 
 def authorize_triage(db,mid,authorized=False):
     if authorized is not True: raise ValueError("Confirme a autorização para consultar este link.")
-    return db.execute("UPDATE media SET state='awaiting',checked=NULL,detail='Autorização confirmada; aguardando metadados.' WHERE id=? AND state='triage'",(mid,)).rowcount
+    return db.execute("UPDATE media SET state='awaiting',access_authorized=1,checked=NULL,detail='Autorização confirmada; aguardando metadados.' WHERE id=? AND state='triage'",(mid,)).rowcount
 
 def review(db,mid,approve,authorized=False):
     if approve and authorized is not True: raise ValueError("Confirme a autorização.")
     if approve:
-        return db.execute("UPDATE media SET state=CASE WHEN verification_result='available' THEN 'available' ELSE 'approved' END WHERE id=? AND state='review'",(mid,)).rowcount
+        return db.execute("UPDATE media SET state=CASE WHEN verification_result='available' THEN 'available' ELSE 'approved' END,access_authorized=1 WHERE id=? AND state='review'",(mid,)).rowcount
     return db.execute("DELETE FROM media WHERE id=?",(mid,)).rowcount
 
 def search_cooldown(db):
@@ -578,9 +598,9 @@ class ViewerHead(HTMLParser):
         if tag=="meta":
             values=dict(attrs)
             key=(values.get("property") or values.get("name") or "").lower()
-            if key in ("og:title","twitter:title","og:type","og:video:type"):
+            if key in ("og:title","twitter:title","og:type","og:video:type","og:image","twitter:image"):
                 value=values.get("content") or ""
-                if value and key not in self.meta: self.meta[key]=value[:300]
+                if value and key not in self.meta: self.meta[key]=value[:2048] if key in ("og:image","twitter:image") else value[:300]
     def handle_endtag(self,tag):
         if tag=="title": self.in_title=False
         if tag=="head": self.in_head=False
@@ -588,10 +608,12 @@ class ViewerHead(HTMLParser):
         if self.in_head and self.in_title and sum(map(len,self.title))<500:
             self.title.append(data[:500])
 
-def viewer_hints(raw):
+def viewer_hints(raw,include_thumbnail=False):
     parser=ViewerHead()
     parser.feed(raw.decode("utf-8",errors="replace"))
     parser.close()
+    thumbnail=parser.meta.get("og:image") or parser.meta.get("twitter:image") or ""
+    def result(name,kind): return (name,kind,thumbnail) if include_thumbnail else (name,kind)
     names=[]
     for value in (parser.meta.get("og:title",""),parser.meta.get("twitter:title",""),"".join(parser.title)):
         name=re.sub(r"\s*[-–|]\s*Google Drive\s*$","",value,flags=re.I)
@@ -599,12 +621,12 @@ def viewer_hints(raw):
         if name: names.append(name)
     for name in names:
         if re.search(r"\.(?:jpg|jpeg|png|webp|gif|avif|bmp|tiff?|heic|heif)$",name,re.I):
-            return name,"image"
+            return result(name,"image")
         if re.search(r"\.(?:mp4|m4v|webm|mov|mkv|avi|mpeg|mpg|3gp)$",name,re.I):
-            return name,"video"
+            return result(name,"video")
     if parser.meta.get("og:type","").lower().startswith("video") and parser.meta.get("og:video:type","").lower().startswith("video/"):
-        return names[0] if names else "","video"
-    return names[0] if names else "","unknown"
+        return result(names[0] if names else "","video")
+    return result(names[0] if names else "","unknown")
 
 def read_drive_viewer(url,timeout):
     """Read a capped HTML head only, from a known file viewer, never a download path."""
@@ -626,7 +648,7 @@ def read_drive_viewer(url,timeout):
         if content not in ("text/html","application/xhtml+xml") or "attachment" in disposition:
             return response.status,None
         raw=response.read(MAX_HTML_BYTES)
-        return 200,viewer_hints(raw)
+        return 200,viewer_hints(raw,include_thumbnail=True)
     finally: conn.close()
 
 def google_viewer_metadata(url,timeout):
@@ -645,13 +667,14 @@ def google_viewer_metadata(url,timeout):
     if status!=200: return metadata_error("Google Drive (HTML)",status,(hints or {}).get("retry_after",0))
     if hints is None:
         return {"state":"pending","kind":None,"detail":"Google Drive: página de visualização não confirmada.","metadata_source":"Google Drive (HTML)"}
-    name,kind=hints
+    name,kind=hints[:2]
+    thumb=normalize_thumbnail(hints[2],url) if len(hints)>2 else ""
     if re.search(r"sign[ -]?in|fazer login|acesso negado|access denied|captcha|too many requests",name,re.I) and kind=="unknown":
         return {"state":"pending","kind":None,"detail":"Google Drive: acesso ou autenticação exigida pela página.","metadata_source":"Google Drive (HTML)","blocked":"access"}
     # A viewer title or video preview hint suggests a type; never confirms file bytes.
     detail={"image":"Título ou metadados HTML sugerem foto; tipo não confirmado.",
             "video":"Título ou metadados HTML sugerem vídeo; tipo não confirmado."}.get(kind,"Página acessível; tipo não identificado.")
-    return {"state":"pending","kind":kind,"detail":detail,"metadata_source":"Google Drive (HTML)","metadata_name":name,"metadata_mime":"","metadata_size":None,"thumbnail":"","head_checked":True}
+    return {"state":"pending","kind":kind,"detail":detail,"metadata_source":"Google Drive (HTML)","metadata_name":name,"metadata_mime":"","metadata_size":None,"thumbnail":thumb,"head_checked":True}
 
 def provider_metadata(url,timeout):
     """Retrieve only metadata for one eligible link. None means use HEAD fallback."""
@@ -775,7 +798,7 @@ def validate_approved(db,mid,timeout):
             db.execute("UPDATE media SET metadata_source=?,metadata_name=?,metadata_mime=?,metadata_size=? WHERE id=?",
                        (metadata["metadata_source"],metadata["metadata_name"],metadata["metadata_mime"],metadata["metadata_size"],mid))
             thumb=metadata.get("thumbnail","")
-            if thumb and kind in ("image","video") and state=="available":
+            if thumb and kind in ("image","video") and not metadata.get("blocked") and state in ("available","pending"):
                 db.execute("UPDATE media SET thumbnail_url=? WHERE id=?",(thumb,mid))
     if state=="nonmedia":
         exclude_url(db,row["url"],detail)

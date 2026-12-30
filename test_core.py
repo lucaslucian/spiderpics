@@ -192,6 +192,80 @@ class Tests(unittest.TestCase):
             self.assertNotIn("thumbnail_url",obj)
             self.assertNotIn(url,obj["title"])
             self.assertEqual(obj["preview_url"],"")
+    def test_review_inspection_is_separate_from_approval(self):
+        with core.db_open(self.path) as db:
+            url="https://drive.google.com/file/d/demo"
+            thumb="https://drive.google.com/thumbnail?id=demo"
+            core.record_results(db,"drive.google.com",[{"url":url,"title":"Public gallery photo.jpg","thumbnail":thumb}])
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            with patch.object(core,"provider_metadata",return_value=None),patch.object(core,"validate_link",return_value=("pending","Página HTML acessível; tipo de mídia não confirmado")):
+                core.validate_approved(db,mid,5)
+            row=db.execute("SELECT * FROM media").fetchone()
+            self.assertFalse(core.media_access_allowed(row))
+            self.assertFalse(core.stream_target(row,"preview"))
+            with self.assertRaises(ValueError): core.authorize_review_access(db,mid,False)
+            self.assertEqual(core.authorize_review_access(db,mid,True),1)
+            row=db.execute("SELECT * FROM media").fetchone()
+            self.assertEqual(row["state"],"review")
+            self.assertEqual(core.preview_url(row),thumb)
+            self.assertEqual(core.stream_target(row,"preview"),thumb)
+            self.assertEqual(core.stream_target(row,"source"),"")
+        handler=object.__new__(app.Handler)
+        handler.path="/api/media?view=review"
+        with patch.object(app,"DB",self.path),patch.object(app,"session_id",return_value="test"),patch.object(handler,"verify_request",return_value=True),patch.object(handler,"response") as response:
+            handler.do_GET()
+            obj=response.call_args.args[1]["items"][0]
+            self.assertEqual(obj["url"],url)
+            self.assertTrue(obj["server_preview"])
+            self.assertFalse(obj["server_source"])
+    def test_proxy_rejects_html_and_unbounded_bytes(self):
+        from unittest.mock import Mock
+        response=Mock(status=200)
+        for mime,length,encoding in (("text/html","1024","identity"),("image/svg+xml","1024","identity"),("image/png",str(core.MAX_STREAM_BYTES+1),"identity"),("image/png","1024","gzip"),("image/png","","identity")):
+            response.getheader.side_effect={"Content-Type":mime,"Content-Length":length,"Content-Encoding":encoding}.get
+            with self.assertRaises(ValueError): app.stream_headers(response,"preview","")
+        response.getheader.side_effect={"Content-Type":"image/png","Content-Length":"4"}.get
+        headers,size=app.stream_headers(response,"preview","")
+        self.assertEqual((headers["Content-Type"],size),("image/png",4))
+        response.status=206
+        response.getheader.side_effect={"Content-Type":"video/mp4","Content-Length":"4","Content-Range":"bytes 0-3/10"}.get
+        self.assertEqual(app.stream_headers(response,"source","bytes=0-3")[1],4)
+        with self.assertRaises(ValueError): app.stream_headers(response,"source","")
+        with self.assertRaises(ValueError): app.stream_range("bytes=0-1,3-4")
+        self.assertEqual(app.stream_range("bytes=0-"),f"bytes=0-{core.MAX_STREAM_BYTES-1}")
+    def test_proxy_blocks_private_resolution(self):
+        import socket
+        with patch.object(app.socket,"getaddrinfo",return_value=[(socket.AF_INET,socket.SOCK_STREAM,6,"",("127.0.0.1",443))]),patch.object(app.http.client,"HTTPSConnection") as conn:
+            with self.assertRaises(ValueError): app.stream_connection("drive.google.com",5)
+            conn.assert_not_called()
+    def test_proxy_only_streams_authorized_known_media(self):
+        from unittest.mock import Mock
+        from io import BytesIO
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://drive.google.com/public/demo.jpg","Authorized photo","image",True)
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+        handler=object.__new__(app.Handler)
+        handler.headers={}
+        handler.wfile=BytesIO()
+        connection=Mock()
+        upstream=Mock(status=200)
+        upstream.getheader.side_effect={"Content-Type":"image/jpeg","Content-Length":"4"}.get
+        upstream.read.return_value=b"data"
+        connection.getresponse.return_value=upstream
+        route=urllib.parse.urlsplit(f"/api/stream?id={mid}&mode=source")
+        with patch.object(app,"DB",self.path),patch.object(app,"stream_connection",return_value=connection),patch.object(handler,"send_response"),patch.object(handler,"send_header"),patch.object(handler,"end_headers"),patch.object(handler,"response") as error:
+            handler.serve_media_stream(route)
+            self.assertEqual(handler.wfile.getvalue(),b"data")
+            self.assertEqual(connection.request.call_args.args[:2],("GET","/public/demo.jpg"))
+            error.assert_not_called()
+            connection.close.assert_called_once()
+            # HTML/redirects return an error without reading body.
+            upstream.status=302
+            upstream.read.reset_mock()
+            handler.serve_media_stream(route)
+            upstream.read.assert_not_called()
+            self.assertEqual(error.call_args.args[0],502)
+        self.assertFalse(app.STREAM_PROVIDERS)
     def test_eligible_and_duplicate(self):
         row={"url":"https://drive.google.com/file/d/x","title":"Public gallery photograph.jpg","content":"Creative Commons"}
         with core.db_open(self.path) as db:
@@ -369,7 +443,7 @@ class Tests(unittest.TestCase):
                 self.assertNotIn("Cookie",args.kwargs["headers"])
                 self.assertNotIn("Authorization",args.kwargs["headers"])
                 if typ.startswith("text/html"):
-                    self.assertEqual(data,("photo.jpg","image"))
+                    self.assertEqual(data,("photo.jpg","image",""))
                     self.assertEqual(response.limit,core.MAX_HTML_BYTES)
                 else:
                     self.assertIsNone(data)

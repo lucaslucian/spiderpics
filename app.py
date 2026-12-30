@@ -4,6 +4,9 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import http.client
+import re
+import socket
 import ipaddress
 import json
 import os
@@ -43,6 +46,8 @@ SESSIONS={}
 ATTEMPTS={}
 JOB={"running":False,"domain":None,"page":None,"message":"Nenhuma busca iniciada."}
 VALIDATION_LOCK=threading.Lock()
+STREAM_LOCK=threading.Lock()
+STREAM_PROVIDERS=set()
 VALIDATION_JOB_LOCK=threading.Lock()
 VALIDATION_STOP=threading.Event()
 VALIDATION_JOB={"running":False,"provider":None,"checked":0,"message":"Nenhuma verificação iniciada.","wait_until":0}
@@ -304,6 +309,46 @@ def login(handler,password):
         SESSIONS[token]=now+43200
     return 200,token
 
+def stream_connection(host,timeout):
+    """Pin a public IPv4 address, while preserving hostname TLS verification."""
+    addresses=socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_STREAM)
+    ips=list(dict.fromkeys(a[4][0] for a in addresses))
+    if not ips or any(not ipaddress.ip_address(ip).is_global for ip in ips):
+        raise ValueError("Destino não público.")
+    conn=http.client.HTTPSConnection(host,443,timeout=timeout)
+    conn._create_connection=lambda address,timeout,source_address: socket.create_connection((ips[0],443),timeout,source_address)
+    return conn
+
+def stream_range(value):
+    if not value: return ""
+    match=re.fullmatch(r"bytes=(\d{1,16})?-(\d{1,16})?",value)
+    if not match or not (match[1] or match[2]): raise ValueError("Intervalo de mídia inválido.")
+    if not match[1]:
+        if int(match[2])<1: raise ValueError("Intervalo de mídia inválido.")
+        return "bytes=-"+str(min(int(match[2]),core.MAX_STREAM_BYTES))
+    start=int(match[1])
+    end=min(int(match[2]) if match[2] else start+core.MAX_STREAM_BYTES-1,start+core.MAX_STREAM_BYTES-1)
+    if end<start: raise ValueError("Intervalo de mídia inválido.")
+    return f"bytes={start}-{end}"
+
+def stream_headers(response,mode,range_value):
+    mime=(response.getheader("Content-Type") or "").split(";",1)[0].strip().lower()
+    allowed=core.STREAM_IMAGE_TYPES if mode=="preview" else core.STREAM_IMAGE_TYPES|core.STREAM_VIDEO_TYPES
+    if mime not in allowed: raise ValueError("O provedor não retornou mídia direta. Abra o link original.")
+    if (response.getheader("Content-Encoding") or "identity").lower()!="identity": raise ValueError("Formato de transmissão não suportado.")
+    length=response.getheader("Content-Length") or ""
+    if not re.fullmatch(r"[0-9]{1,12}",length) or not 0<int(length)<=core.MAX_STREAM_BYTES:
+        raise ValueError("Tamanho não informado ou acima do limite de 128 MiB por resposta. Abra diretamente.")
+    headers={"Content-Type":mime,"Content-Length":str(int(length))}
+    if response.status==206:
+        cr=response.getheader("Content-Range") or ""
+        match=re.fullmatch(r"bytes (\d{1,16})-(\d{1,16})/(\d{1,16}|\*)",cr)
+        if not range_value or not match or int(match[2])-int(match[1])+1!=int(length):
+            raise ValueError("Intervalo de resposta não reconhecido.")
+        headers["Content-Range"]=cr
+    if response.getheader("Accept-Ranges")=="bytes" or response.status==206: headers["Accept-Ranges"]="bytes"
+    return headers,int(length)
+
 class Handler(BaseHTTPRequestHandler):
     server_version="SpiderPics"
     def log_message(self,*a): pass
@@ -334,6 +379,66 @@ class Handler(BaseHTTPRequestHandler):
             if origin and origin != "http://"+self.headers.get("Host",""):
                 self.response(403,{"error":"Origem inválida"}); return False
         return True
+    def serve_media_stream(self,route):
+        # Authenticated caller chooses an item ID, not an arbitrary destination URL.
+        try:
+            params=dict(urllib.parse.parse_qsl(route.query,max_num_fields=3))
+            mid,mode=int(params.get("id","")),params.get("mode","")
+            if mode not in ("source","preview"): raise ValueError("Modo inválido.")
+            range_value=stream_range(self.headers.get("Range",""))
+            with core.db_open(DB) as db:
+                row=db.execute("SELECT * FROM media WHERE id=?",(mid,)).fetchone()
+                url=core.stream_target(row,mode) if row else ""
+                if not url:
+                    self.response(404,{"error":"Nenhuma mídia direta autorizada para este item."}); return
+                provider=row["provider"]
+                cfg=core.get_settings(db)
+                if core.validation_block(db,provider):
+                    self.response(429,{"error":"Provedor suspenso. Aguarde o prazo de suspensão."}); return
+        except (ValueError,sqlite_error()):
+            self.response(400,{"error":"Consulta de mídia inválida."}); return
+        with STREAM_LOCK:
+            if provider in STREAM_PROVIDERS or len(STREAM_PROVIDERS)>=2:
+                self.response(429,{"error":"Limite de transmissões simultâneas. Aguarde."}); return
+            STREAM_PROVIDERS.add(provider)
+        conn=None
+        sent=False
+        try:
+            u=urllib.parse.urlsplit(url)
+            # No following redirects, no forwarding browser credentials or cookies.
+            if core.normalize_thumbnail(url,row["url"])!=url and core.normalize_url(url)!=url:
+                raise ValueError("Destino de mídia inválido.")
+            conn=stream_connection(u.hostname,cfg["validation_timeout"])
+            headers={"Accept":"image/*, video/*","Accept-Encoding":"identity","User-Agent":"SpiderPics/0.1 (manual preview)"}
+            if range_value: headers["Range"]=range_value
+            conn.request("GET",u.path+("?" + u.query if u.query else ""),headers=headers)
+            upstream=conn.getresponse()
+            if upstream.status not in (200,206):
+                if upstream.status in (401,403,429,451,503):
+                    retry=core.retry_after_seconds(upstream.getheader("Retry-After"))
+                    with core.db_open(DB) as db:
+                        core.record_validation_block(db,provider,{"detail":f"HTTP {upstream.status}"+(f"; Retry-After: {retry}s" if retry else "")},cfg)
+                self.response(502,{"error":f"Provedor retornou HTTP {upstream.status}. Abra diretamente ou tente mais tarde."}); return
+            out,length=stream_headers(upstream,mode,range_value)
+            self.send_response(upstream.status)
+            for key,value in out.items(): self.send_header(key,value)
+            for key,value in {"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; sandbox","Referrer-Policy":"no-referrer","Cross-Origin-Resource-Policy":"same-origin","Content-Disposition":"inline","Connection":"close"}.items(): self.send_header(key,value)
+            self.end_headers()
+            sent=True
+            self.close_connection=True
+            remaining=length
+            while remaining:
+                data=upstream.read(min(64*1024,remaining))
+                if not data: break
+                self.wfile.write(data)
+                remaining-=len(data)
+        except (OSError,http.client.HTTPException,ValueError,sqlite_error()) as exc:
+            if not sent:
+                self.response(502,{"error":str(exc) if isinstance(exc,ValueError) else "Falha temporária ao carregar mídia pelo servidor."})
+        finally:
+            if conn: conn.close()
+            with STREAM_LOCK: STREAM_PROVIDERS.discard(provider)
+
     def do_GET(self):
         if not self.verify_request(): return
         route=urllib.parse.urlsplit(self.path)
@@ -344,7 +449,8 @@ class Handler(BaseHTTPRequestHandler):
         if route.path=="/healthz": self.response(200,{"ok":True,"manual_only":True}); return
         if not session_id(self): self.response(401,{"error":"Entre para acessar."}); return
         try:
-            if route.path=="/api/status": self.response(200,snapshot())
+            if route.path=="/api/stream": self.serve_media_stream(route)
+            elif route.path=="/api/status": self.response(200,snapshot())
             elif route.path=="/api/settings":
                 with core.db_open(DB) as db: cfg=core.get_settings(db)
                 cfg={k:cfg[k] for k in core.DEFAULTS}
@@ -365,8 +471,10 @@ class Handler(BaseHTTPRequestHandler):
                 # Review records expose only metadata, not raw links, until authorization.
                 for item in items:
                     item["preview_url"]=core.preview_url(item)
+                    item["server_source"]=bool(core.stream_target(item,"source"))
+                    item["server_preview"]=bool(core.stream_target(item,"preview"))
                     item.pop("thumbnail_url",None)
-                    if view in ("review","triage"): item.pop("url",None)
+                    if view in ("review","triage") and not core.media_access_allowed(item): item.pop("url",None)
                 self.response(200,{"items":items,"total":total,"page":page})
             else: self.response(404,{"error":"Página não encontrada"})
         except (ValueError,sqlite_error()): self.response(400,{"error":"Consulta inválida"})
@@ -422,6 +530,11 @@ class Handler(BaseHTTPRequestHandler):
                 with core.db_open(DB) as db:
                     if core.authorize_triage(db,int(body["id"]),body.get("authorized")):
                         core.log(db,"catalog","Item de triagem autorizado e encaminhado à fila de verificação.")
+            elif path=="/api/review/access":
+                with core.db_open(DB) as db:
+                    if not core.authorize_review_access(db,int(body["id"]),body.get("authorized")):
+                        raise ValueError("Item não disponível para inspeção.")
+                    core.log(db,"catalog","Acesso individual para revisão autorizado.")
             elif path=="/api/review":
                 with core.db_open(DB) as db:
                     approved=body.get("approve") is True
