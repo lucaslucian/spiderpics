@@ -30,7 +30,30 @@ const phases={collecting:'Coleta',processing:'Tratamento',complete:'Concluída'}
 for(const r of d.searches||[]){const tr=el('tr');tr.append(el('td',date(r.created)),el('td',phases[r.phase]+(!d.job.running&&r.phase!=='complete'?' pendente':'')),el('td',r.domains_done+'/'+r.domains_total),el('td',r.pages),el('td',r.processed+'/'+r.pages),el('td',r.results));history.append(tr);}
 if(!history.children.length){const tr=el('tr'),td=el('td','Nenhuma rodada registrada.','muted');td.colSpan=6;tr.append(td);history.append(tr);}
 const events=$('events');const scroll=events.scrollTop;
-rows(events,d.events,r=>{let n=el('div',undefined,'event-row'+(r.kind==='warning'?' warning':''));n.append(el('time',date(r.ts)),el('span',r.message));return n;},'Nenhuma atividade.');events.scrollTop=scroll;}
+rows(events,d.events,r=>{
+  const warnings=r.warnings||[];
+  const n=el('div',undefined,'event-row'+(r.kind==='warning'?' warning':'')+(warnings.length?' has-warnings':''));
+  const content=el('div',undefined,'event-content');
+  const line=el('div',undefined,'event-message');
+  if(r.kind==='warning'||warnings.length||/\b[1-9][0-9]* avisos?\b/.test(r.message)){
+    const icon=el('span','!','event-warning-icon');icon.setAttribute('aria-label','Aviso');line.append(icon);
+  }
+  line.append(el('span',r.message));content.append(line);
+  if(warnings.length){
+    const list=el('div',undefined,'engine-warnings');
+    for(const w of warnings){
+      const badge=el('span',undefined,'engine-warning');
+      badge.append(el('strong',w.engine),el('span',' · '+w.reason));
+      if(w.until){
+        const t=Date.parse(w.until);
+        badge.append(el('span',' até '+(Number.isFinite(t)?date(t/1000):w.until)));
+      }
+      list.append(badge);
+    }
+    content.append(list);
+  }
+  n.append(el('time',date(r.ts)),content);return n;
+},'Nenhuma atividade.');events.scrollTop=scroll;}
 $('start').onclick=()=>action(async()=>{await api('start',{});await refresh();});$('pause').onclick=()=>action(async()=>{await api('pause',{});await refresh();});$('reset').onclick=()=>action(async()=>{if(confirm('Redefinir a posição e descartar as páginas da rodada pendente? O catálogo já tratado será preservado.')){await api('reset',{});await refresh();}});
 function btn(text,fn){const b=el('button',text);b.onclick=()=>action(fn);return b;}
 function mediaPreview(r){

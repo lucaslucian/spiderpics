@@ -113,6 +113,32 @@ class Tests(unittest.TestCase):
             row=db.execute("SELECT * FROM media").fetchone()
             self.assertEqual(row["url"],"https://drive.google.com/file/d/x")
             self.assertEqual(row["thumbnail_url"],"")
+    def test_engine_warnings_logged_with_page(self):
+        entries=[["google","guard: suspended until 2026-12-31 12:07:04Z"],["brave","too many requests"],
+                 ["bing","access denied"],["yandex","timeout"],["other","new reason"],["brave","too many requests"]]
+        with core.db_open(self.path) as db:
+            core.save_settings(db,{"domains":["drive.google.com"],"pages":1})
+            run=core.begin_search(db)
+            target=db.execute("SELECT * FROM search_targets").fetchone()
+            core.save_search_page(db,run["id"],target,{"results":[{"url":"https://drive.google.com/file/d/x"}],"unresponsive_engines":entries},json.loads(run["config"]))
+        with patch.object(app,"DB",self.path): event=app.snapshot()["events"][0]
+        self.assertIn("5 avisos",event["message"])
+        self.assertEqual(event["warnings"],[
+            {"engine":"google","reason":"Suspenso pelo Guard","until":"2026-12-31T12:07:04Z"},
+            {"engine":"brave","reason":"Limite de requisições"},
+            {"engine":"bing","reason":"Acesso negado"},
+            {"engine":"yandex","reason":"Tempo limite excedido"},
+            {"engine":"other","reason":"new reason"}])
+    def test_warning_migration_preserves_activity(self):
+        with core.db_open(self.path) as db:
+            core.log(db,"search","Registro anterior: 2 avisos.")
+            db.execute("ALTER TABLE activity DROP COLUMN warnings_json")
+        core.initialize(self.path)
+        core.initialize(self.path)
+        with patch.object(app,"DB",self.path): event=app.snapshot()["events"][0]
+        self.assertEqual(event["message"],"Registro anterior: 2 avisos.")
+        self.assertEqual(event["warnings"],[])
+
     def test_recent_activity_limit(self):
         with core.db_open(self.path) as db:
             for i in range(30): core.log(db,"search",str(i))
@@ -236,5 +262,7 @@ class Tests(unittest.TestCase):
             app.run_discovery()
         with core.db_open(self.path) as db:
             self.assertEqual(db.execute("SELECT page FROM checkpoints").fetchone()[0],1)
+            event=db.execute("SELECT warnings_json FROM activity ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertEqual(json.loads(event[0]),[{"engine":"guard","reason":"Ocupado"}])
 
 if __name__=="__main__": unittest.main(verbosity=2)

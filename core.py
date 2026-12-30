@@ -63,6 +63,8 @@ def initialize(path):
         """)
         if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
             db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
+        if "warnings_json" not in {r["name"] for r in db.execute("PRAGMA table_info(activity)")}:
+            db.execute("ALTER TABLE activity ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]'")
         if first_durable_search:
             db.execute("UPDATE settings SET value='0' WHERE key='pages' AND value='10'")
         for k,v in DEFAULTS.items():
@@ -216,7 +218,7 @@ def save_search_page(db,rid,target,data,cfg):
     """Persist one response and advance its position in the same durable transaction."""
     domain,page=target["domain"],target["next_page"]
     rows=data["results"]
-    failures=data.get("unresponsive_engines") or []
+    failures=engine_warnings(data.get("unresponsive_engines"))
     # Keep only bounded result metadata required for later classification, not media or search-engine HTML.
     fields={"url":2048,"title":300,"content":800,"thumbnail":2048,"thumbnail_url":2048}
     metadata=[{k:v[:limit] for k,limit in fields.items() if isinstance((v:=row.get(k)),str) and (k not in ("url","thumbnail","thumbnail_url") or len(v)<=limit)}
@@ -237,7 +239,8 @@ def save_search_page(db,rid,target,data,cfg):
     db.execute("UPDATE checkpoints SET page=?,empty=?,done=?,checked=? WHERE domain=?",
                (page+1,empty,int(exhausted),now,domain))
     db.execute("UPDATE search_runs SET updated=? WHERE id=?",(now,rid))
-    log(db,"search",f"{domain} · página {page}: {len(rows)} resultados salvos, {len(failures)} avisos.")
+    warning_count=f" · {len(failures)} aviso"+("s" if len(failures)!=1 else "") if failures else ""
+    log(db,"search",f"{domain} · página {page}: {len(rows)} resultados salvos{warning_count}.",warnings=failures)
 
 def process_search_page(db,rid):
     """Commit catalog changes and completion marker together; replay after rollback is safe."""
@@ -287,8 +290,40 @@ def guard_search(cfg,domain,page):
         return data
     finally: conn.close()
 
-def log(db,kind,msg):
-    db.execute("INSERT INTO activity(ts,kind,message) VALUES(?,?,?)",(time.time(),kind,str(msg)[:350]))
+def engine_warnings(value):
+    """Normalize SearXNG/Guard engine warnings without guessing unknown reasons."""
+    translated={
+        "access denied":"Acesso negado", "too many requests":"Limite de requisições",
+        "too many request":"Limite de requisições", "timeout":"Tempo limite excedido",
+        "captcha":"CAPTCHA", "parsing error":"Erro ao interpretar resposta",
+        "unexpected crash":"Falha interna do buscador", "http error":"Erro HTTP",
+        "ssl error: certificate validation has failed":"Certificado SSL inválido",
+        "busy":"Ocupado", "unavailable":"Indisponível",
+    }
+    if not isinstance(value,(list,tuple)): return []
+    warnings=[]
+    for entry in value:
+        if not isinstance(entry,(list,tuple)) or len(entry)<2: continue
+        engine,reason=entry[:2]
+        if not isinstance(engine,str) or not isinstance(reason,str): continue
+        engine=" ".join(engine.split())[:80]
+        reason=" ".join(reason.split())[:180]
+        if not engine: continue
+        lower=reason.lower()
+        until=re.fullmatch(r"guard: suspended until (\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})Z",reason,re.I)
+        if until:
+            item={"engine":engine,"reason":"Suspenso pelo Guard","until":until.group(1)+"T"+until.group(2)+"Z"}
+        elif lower.startswith("suspended:"):
+            detail=reason.split(":",1)[1].strip()
+            item={"engine":engine,"reason":"Suspenso: "+translated.get(detail.lower(),detail)}
+        else:
+            item={"engine":engine,"reason":translated.get(lower,reason or "Motivo não informado")}
+        if item not in warnings: warnings.append(item)
+    return warnings
+
+def log(db,kind,msg,warnings=None):
+    db.execute("INSERT INTO activity(ts,kind,message,warnings_json) VALUES(?,?,?,?)",
+               (time.time(),kind,str(msg)[:350],json.dumps(warnings or [],ensure_ascii=False)))
     db.execute("DELETE FROM activity WHERE id NOT IN (SELECT id FROM activity ORDER BY id DESC LIMIT 500)")
 
 def validate_link(url,timeout):

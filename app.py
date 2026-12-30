@@ -109,7 +109,7 @@ def run_discovery():
             with core.db_open(DB) as db:
                 save_key(db,"last_search",time.time())
                 if not data["results"] and data.get("unresponsive_engines"):
-                    core.log(db,"warning",f"{domain} · página {page}: mecanismos indisponíveis; posição preservada.")
+                    core.log(db,"warning",f"{domain} · página {page}: mecanismos indisponíveis; posição preservada.",warnings=core.engine_warnings(data.get("unresponsive_engines")))
                     set_job(message="Mecanismos indisponíveis. Continue manualmente.")
                     return
                 core.save_search_page(db,rid,target,data,cfg)
@@ -152,6 +152,7 @@ def snapshot():
         media_types={r["kind"]:r["n"] for r in db.execute("SELECT kind,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY kind")}
         checkpoints=[dict(r) for r in db.execute("SELECT * FROM checkpoints ORDER BY domain")]
         events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 20")]
+        for event in events: event["warnings"]=json.loads(event.pop("warnings_json"))
         searches=core.search_history(db)
         providers=[dict(r) for r in db.execute("SELECT provider,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY provider ORDER BY n DESC")]
     with JOB_LOCK: job=dict(JOB)
