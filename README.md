@@ -1,0 +1,57 @@
+# SpiderPics
+
+Catálogo web de fotos e vídeos com descoberta manual via SearXNG Guard. Python 3 e SQLite, sem dependências Python externas.
+
+## Instalar
+
+No servidor Debian/systemd, com SearXNG Guard disponível em `127.0.0.1:8890`:
+
+```bash
+git clone https://github.com/lucaslucian/spiderpics.git /opt/spiderpics
+cd /opt/spiderpics
+sudo bash install.sh
+```
+
+O instalador sugere o IP do Tailscale (ou localhost, se indisponível), porta **3006**, e solicita a senha de administração. O serviço inicia após o boot, mas **nenhuma busca ou validação inicia automaticamente**. Acesse o endereço exibido pelo instalador.
+
+## Usar
+
+- **Visão geral → Iniciar / continuar**: começa uma rodada manual de descoberta, domínio por domínio, via Guard.
+- **Pausar**: encerra após a consulta corrente; a posição fica persistida.
+- **Configurações**: intervalo de 90 s (mínimo), páginas por domínio, domínios habilitados, idioma, janela opcional (padrão nenhuma), termos complementares, porta local do Guard, timeouts e prazos mínimos de reverificação manual.
+- **Revisar**: resultados com indicação explícita de publicação em metadados; aprovação exige autorização.
+- **Catálogo → Adicionar link**: inclua um endereço HTTPS de provedor suportado que você tenha direito de catalogar. Links MEGA exigem chave completa fornecida.
+- **Verificar**: consulta manual de metadados HTTP HEAD para mídia aprovada. Não baixa os originais; não segue redirecionamentos, não abre pastas, não tenta autenticação nem adivinha chaves. HTML acessível não comprova que o arquivo está disponível. Para MEGA, confirme pelo site original.
+
+O projeto não presume que um resultado indexado seja consentimento de publicação: links sem indicação de divulgação não entram na área de revisão, e não são baixados ou expandidos automaticamente. O catálogo armazena apenas metadados aprovados ou candidatos para revisão. A primeira versão não extrai arquivos individuais de pastas, nem incorpora previews ou players remotos; as mídias aprovadas abrem no provedor original.
+
+## Atualizar
+
+```bash
+cd /opt/spiderpics
+git pull --ff-only && sudo bash install.sh
+```
+
+Configurações, credenciais e catálogo são preservados em `/var/lib/spiderpics` e `/etc/spiderpics.env`. O processo usa uma conta de serviço própria. O instalador não altera o StreamRadar, SearXNG ou Guard.
+
+## Diagnóstico
+
+```bash
+systemctl status spiderpics --no-pager
+journalctl -u spiderpics -n 50 --no-pager
+```
+
+Para redefinir a senha:
+
+```bash
+sudo -u spiderpics env SPIDERPICS_STATE=/var/lib/spiderpics python3 /opt/spiderpics-app/app.py reset-auth
+sudo systemctl restart spiderpics
+```
+
+## Testes
+
+```bash
+python3 -B test_core.py
+```
+
+Os testes não fazem buscas reais. A disponibilidade dos provedores depende do Guard e de seus limites; a validação em produção deve ser feita pelo administrador.
