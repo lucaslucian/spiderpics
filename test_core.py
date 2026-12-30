@@ -220,6 +220,21 @@ class Tests(unittest.TestCase):
             self.assertEqual(obj["url"],url)
             self.assertTrue(obj["server_preview"])
             self.assertFalse(obj["server_source"])
+    def test_share_page_not_advertised_as_direct_media(self):
+        with core.db_open(self.path) as db:
+            url="https://www.dropbox.com/scl/fi/example/photo.jpg"
+            core.add_manual(db,url,"Photo.jpg","image",True)
+            row=db.execute("SELECT * FROM media WHERE url=?",(url,)).fetchone()
+            self.assertEqual(core.preview_url(row),"")
+            self.assertEqual(core.stream_target(row,"source"),"")
+            db.execute("UPDATE media SET metadata_mime='image/jpeg',metadata_source='HTTP HEAD' WHERE url=?",(url,))
+            row=db.execute("SELECT * FROM media WHERE url=?",(url,)).fetchone()
+            self.assertEqual(core.stream_target(row,"source"),url)
+            db.execute("UPDATE media SET metadata_source='Dropbox (HTML)',thumbnail_url='https://www.dropbox.com/thumbnail/example' WHERE url=?",(url,))
+            row=db.execute("SELECT * FROM media WHERE url=?",(url,)).fetchone()
+            self.assertEqual(core.preview_url(row),"https://www.dropbox.com/thumbnail/example")
+            self.assertEqual(core.stream_target(row,"source"),"")
+
     def test_proxy_rejects_html_and_unbounded_bytes(self):
         from unittest.mock import Mock
         response=Mock(status=200)

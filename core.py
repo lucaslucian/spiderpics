@@ -325,13 +325,40 @@ def normalize_thumbnail(value, media_url):
 def media_access_allowed(row):
     return row["state"] in ("approved","available","pending") or (row["state"]=="review" and bool(row["access_authorized"]))
 
+def direct_media_candidate(row):
+    """Do not confuse metadata about a file with a direct link to its bytes."""
+    url=row["url"];u=urllib.parse.urlsplit(url)
+    mime=row["metadata_mime"]
+    source=row["metadata_source"]
+    if "HTTP HEAD" in source and mime.startswith(("image/","video/")):
+        return True
+    if "(HTML)" in source or "Página HTML acessível" in row["detail"]:
+        return False
+    provider=HOSTS.get(u.hostname)
+    share_prefixes={
+        "Google Drive":("/file/d/","/drive/","/open"),
+        "Google Fotos":("/share/","/photo/"),
+        "MEGA":("/file/","/folder/"),
+        "Dropbox":("/s/","/scl/fi/"),
+        "MediaFire":("/file/",),
+        "OneDrive":("/",),
+        "4shared":("/photo/","/video/","/file/"),
+        "GoFile":("/d/",),
+        "Pixeldrain":("/u/","/l/"),
+        "pCloud":("/publink/",),
+        "Box":("/s/",),
+        "Yandex Disk":("/d/","/i/"),
+        "Proton Drive":("/urls/",),
+    }
+    return not any(u.path.startswith(prefix) for prefix in share_prefixes.get(provider,()))
+
 def preview_url(row):
     """Return a link without retrieving bytes; only after individual authorization."""
     if not media_access_allowed(row) or row["kind"] not in ("image","video"): return ""
     url=row["url"]
     thumb=normalize_thumbnail(row["thumbnail_url"],url)
-    if thumb: return thumb
-    if row["kind"]=="image" and (re.search(IMAGE_EXT,urllib.parse.urlsplit(url).path,re.I)
+    if thumb and (thumb!=url or direct_media_candidate(row)): return thumb
+    if direct_media_candidate(row) and row["kind"]=="image" and (re.search(IMAGE_EXT,urllib.parse.urlsplit(url).path,re.I)
                                   or ((row["state"]=="available" or row["verification_result"]=="available") and (row["detail"].startswith("image/") or row["metadata_mime"].startswith("image/")))):
         return normalize_thumbnail(url,url)
     return ""
@@ -343,7 +370,7 @@ MAX_STREAM_BYTES=128*1024*1024
 def stream_target(row,mode):
     if not media_access_allowed(row): return ""
     if mode=="preview": return preview_url(row)
-    if mode!="source" or row["kind"] not in ("image","video"): return ""
+    if mode!="source" or row["kind"] not in ("image","video") or not direct_media_candidate(row): return ""
     mime=row["metadata_mime"]
     if mime in (STREAM_IMAGE_TYPES|STREAM_VIDEO_TYPES) or re.search(IMAGE_EXT if row["kind"]=="image" else VIDEO_EXT,urllib.parse.urlsplit(row["url"]).path,re.I):
         return normalize_url(row["url"]) or ""
