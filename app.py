@@ -86,28 +86,28 @@ def run_discovery():
                     core.log(db,"search",f"Rodada {rid}: coleta completa. Iniciando tratamento local.")
                     phase="processing"
                     break
-                last=core.get_settings(db).get("last_search",0)
+                deadline,previous_delay=core.search_cooldown(db)
             domain,page=target["domain"],target["next_page"]
-            wait=max(0,last+cfg["interval"]-time.time())
-            set_job(domain=domain,page=page,message=f"Aguardando intervalo de {wait:.0f}s." if wait else "Consultando Guard.")
-            if wait: log_activity("search",f"{domain} · página {page}: aguardando {wait:.0f}s para consultar.")
+            wait=max(0,deadline-time.time())
+            set_job(domain=domain,page=page,wait_until=deadline if wait else 0,wait_delay=previous_delay,message="Aguardando intervalo." if wait else "Consultando Guard.")
+            if wait: log_activity("search",f"{domain} · página {page}: aguardando {wait:.0f}s (intervalo sorteado: {previous_delay}s).")
             if STOP.wait(wait): break
-            set_job(message="Consultando Guard.")
+            set_job(message="Consultando Guard.",wait_until=0)
             # Persist the attempt before network I/O to preserve the minimum cooldown after a crash.
             with core.db_open(DB) as db:
-                save_key(db,"last_search",time.time())
-                core.log(db,"search",f"{domain} · página {page}: consultando SearXNG Guard.")
+                delay=core.begin_search_attempt(db,cfg["timeout"])
+                core.log(db,"search",f"{domain} · página {page}: consultando SearXNG Guard. Próximo intervalo: {delay}s.")
             try:
                 data=core.guard_search(cfg,domain,page)
             except Exception:
                 with core.db_open(DB) as db:
-                    save_key(db,"last_search",time.time())
+                    core.finish_search_attempt(db,delay)
                     core.log(db,"warning",f"{domain} · página {page}: Guard indisponível; posição preservada.")
                 set_job(message="Guard indisponível. Continue manualmente.")
                 return
             # No classification or catalog writes occur until the complete collection is durable.
             with core.db_open(DB) as db:
-                save_key(db,"last_search",time.time())
+                core.finish_search_attempt(db,delay)
                 if not data["results"] and data.get("unresponsive_engines"):
                     core.log(db,"warning",f"{domain} · página {page}: mecanismos indisponíveis; posição preservada.",warnings=core.engine_warnings(data.get("unresponsive_engines")))
                     set_job(message="Mecanismos indisponíveis. Continue manualmente.")
@@ -127,7 +127,7 @@ def run_discovery():
         log_activity("warning","Falha na operação manual; páginas e posição já gravadas preservadas.")
         set_job(message="Falha na operação. Consulte os registros.")
     finally:
-        set_job(running=False)
+        set_job(running=False,wait_until=0)
 
 def recover_search():
     with core.db_open(DB) as db:
@@ -156,6 +156,9 @@ def snapshot():
         searches=core.search_history(db)
         providers=[dict(r) for r in db.execute("SELECT provider,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY provider ORDER BY n DESC")]
     with JOB_LOCK: job=dict(JOB)
+    if job.get("running") and job.get("wait_until"):
+        remaining=max(0,job["wait_until"]-time.time())
+        job["message"]=f"Aguardando {remaining:.0f}s (intervalo sorteado: {job.get('wait_delay',0)}s)."
     return {"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches}
 
 def session_id(handler):

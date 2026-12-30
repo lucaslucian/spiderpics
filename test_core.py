@@ -54,11 +54,55 @@ class Tests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT state FROM media").fetchone()[0],"approved")
     def test_config_limits(self):
         with core.db_open(self.path) as db:
-            with self.assertRaises(ValueError): core.save_settings(db,{"interval":10})
-            cfg=core.save_settings(db,{"interval":120,"domains":["mega.nz"],"pages":5})
-            self.assertEqual(cfg["interval"],120)
+            with self.assertRaises(ValueError): core.save_settings(db,{"interval_min":10})
+            cfg=core.save_settings(db,{"interval_min":120,"interval_max":130,"domains":["mega.nz"],"pages":5})
+            self.assertEqual(cfg["interval_min"],120)
+            self.assertEqual(cfg["interval_max"],130)
+            with self.assertRaises(ValueError): core.save_settings(db,{"interval_min":50,"interval_max":30})
             self.assertEqual(cfg["time_range"],"")
             with self.assertRaises(ValueError): core.save_settings(db,{"domains":["evil.invalid"]})
+    def test_random_cooldown_persists_and_resamples(self):
+        with core.db_open(self.path) as db:
+            self.assertEqual(core.get_settings(db)["interval_min"],30)
+            self.assertEqual(core.get_settings(db)["interval_max"],40)
+        with patch.object(core.random,"randint",side_effect=[31,39]) as draw,patch.object(core.time,"time",return_value=1000):
+            with core.db_open(self.path) as db:
+                delay=core.begin_search_attempt(db,35)
+                self.assertEqual(delay,31)
+                self.assertEqual(core.search_cooldown(db),(1066,31))
+        with patch.object(core.time,"time",return_value=1010):
+            with core.db_open(self.path) as db: core.finish_search_attempt(db,31)
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            self.assertEqual(core.search_cooldown(db),(1041,31))
+        with patch.object(core.random,"randint",return_value=39) as draw,patch.object(core.time,"time",return_value=1041):
+            with core.db_open(self.path) as db:
+                self.assertEqual(core.begin_search_attempt(db,35),39)
+                self.assertEqual(core.search_cooldown(db),(1115,39))
+            draw.assert_called_once_with(30,40)
+    def test_fixed_interval_migration_keeps_existing_deadline(self):
+        with core.db_open(self.path) as db:
+            db.execute("DELETE FROM settings WHERE key IN ('interval_min','interval_max','next_search_at','search_delay')")
+            db.execute("INSERT INTO settings VALUES('interval','90')")
+            db.execute("UPDATE settings SET value='1000' WHERE key='last_search'")
+        core.initialize(self.path)
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            cfg=core.get_settings(db)
+            self.assertEqual((cfg["interval_min"],cfg["interval_max"]),(30,40))
+            self.assertNotIn("interval",cfg)
+            self.assertEqual(core.search_cooldown(db),(1090,90))
+    def test_new_random_delay_per_query(self):
+        with core.db_open(self.path) as db:
+            core.save_settings(db,{"domains":["drive.google.com"],"pages":3})
+        app.STOP.clear()
+        with patch.object(app,"DB",self.path),patch.object(app.STOP,"wait",return_value=False),patch.object(core.random,"randint",side_effect=[30,37,40]) as draw,patch.object(core,"guard_search",return_value={"results":[{"url":"https://drive.google.com/file/d/x"}],"unresponsive_engines":[]}):
+            app.run_discovery()
+            self.assertEqual(draw.call_count,3)
+        with core.db_open(self.path) as db:
+            messages=[r[0] for r in db.execute("SELECT message FROM activity ORDER BY id")]
+            self.assertEqual([m.rsplit(": ",1)[-1] for m in messages if "Próximo intervalo:" in m],["30s.","37s.","40s."])
+            self.assertEqual(core.search_cooldown(db)[1],40)
     def test_search_only_via_guard(self):
         responses=[(200,{"allowed":["bing"],"providers":[]}),(200,{"results":[]})]
         requests=[]

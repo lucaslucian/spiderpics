@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 import re
+import random
 import sqlite3
 import time
 import urllib.parse
@@ -27,7 +28,7 @@ PROVIDERS = {
 SEARCH_DOMAINS = [h for hs in PROVIDERS.values() for h in hs if not h.startswith("www.")]
 HOSTS = {h: p for p, hs in PROVIDERS.items() for h in hs}
 DEFAULTS = {
-    "interval": 90, "timeout": 35, "pages": 0, "empty_pages": 2,
+    "interval_min": 30, "interval_max": 40, "timeout": 35, "pages": 0, "empty_pages": 2,
     "language": "all", "time_range": "", "guard_port": 8890,
     "domains": SEARCH_DOMAINS.copy(), "terms": "",
     "validation_timeout": 20, "recheck_days": 7, "retry_hours": 24,
@@ -71,17 +72,25 @@ def initialize(path):
             db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v,ensure_ascii=False)))
         db.execute("INSERT OR IGNORE INTO settings VALUES('cursor','0')")
         db.execute("INSERT OR IGNORE INTO settings VALUES('last_search','0')")
+        previous=get_settings(db)
+        # Keep a possible in-flight cooldown from the earlier fixed-interval version.
+        legacy_delay=previous.get("interval",0)
+        legacy_deadline=previous.get("last_search",0)+legacy_delay if previous.get("last_search") else 0
+        db.execute("INSERT OR IGNORE INTO settings VALUES('next_search_at',?)",(json.dumps(legacy_deadline),))
+        db.execute("INSERT OR IGNORE INTO settings VALUES('search_delay',?)",(json.dumps(legacy_delay),))
+        db.execute("DELETE FROM settings WHERE key='interval'")
 
 def get_settings(db):
     return {r["key"]:json.loads(r["value"]) for r in db.execute("SELECT key,value FROM settings")}
 
 def save_settings(db, incoming):
     out={}
-    bounds={"interval":(90,3600),"timeout":(5,35),"pages":(0,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168)}
+    bounds={"interval_min":(15,3600),"interval_max":(15,3600),"timeout":(5,35),"pages":(0,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168)}
     for k,(lo,hi) in bounds.items():
         v=incoming.get(k,DEFAULTS[k])
         if type(v) is not int or not lo<=v<=hi: raise ValueError(f"{k}: informe {lo}–{hi}")
         out[k]=v
+    if out["interval_min"]>out["interval_max"]: raise ValueError("O intervalo mínimo não pode superar o máximo.")
     lang=incoming.get("language","all")
     if not isinstance(lang,str) or not re.fullmatch(r"(?:all|[a-z]{2,3}(?:-[A-Za-z]{2,4})?)",lang): raise ValueError("Idioma inválido")
     out["language"]=lang
@@ -192,6 +201,29 @@ def review(db,mid,approve,authorized=False):
     if approve:
         return db.execute("UPDATE media SET state='approved',detail='' WHERE id=? AND state='review'",(mid,)).rowcount
     return db.execute("DELETE FROM media WHERE id=?",(mid,)).rowcount
+
+def search_cooldown(db):
+    cfg=get_settings(db)
+    return cfg.get("next_search_at",0),cfg.get("search_delay",0)
+
+def save_search_timing(db,delay,now):
+    for key,value in (("last_search",now),("next_search_at",now+delay),("search_delay",delay)):
+        db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(key,json.dumps(value)))
+
+def begin_search_attempt(db,timeout=None):
+    """Sample once for every actual query; persist before contacting the Guard."""
+    cfg=get_settings(db)
+    delay=random.randint(cfg["interval_min"],cfg["interval_max"])
+    now=time.time()
+    save_search_timing(db,delay,now)
+    # An interrupted request may still be running upstream. Reserve its timeout too.
+    reserve=cfg["timeout"] if timeout is None else timeout
+    db.execute("UPDATE settings SET value=? WHERE key='next_search_at'",(json.dumps(now+reserve+delay),))
+    return delay
+
+def finish_search_attempt(db,delay):
+    # The full sampled interval starts after the response (including failures).
+    save_search_timing(db,delay,time.time())
 
 def active_search(db):
     return db.execute("SELECT * FROM search_runs WHERE phase!='complete' ORDER BY id DESC LIMIT 1").fetchone()
