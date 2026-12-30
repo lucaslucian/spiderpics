@@ -55,16 +55,95 @@ DEFAULTS = {
     "interval_min": 30, "interval_max": 40, "timeout": 35, "pages": 15, "batch_pages": 5, "empty_pages": 2,
     "language": "all", "time_range": "month", "guard_port": 8890,
     "domains": SEARCH_DOMAINS.copy(), "terms": "", "search_prefixes": {k:list(v) for k,v in SEARCH_PREFIXES.items()},
+    "auto_search": True, "auto_hours":24, "search_profiles":["image","video"], "profile_pages":3,
     "validation_timeout": 20, "recheck_days": 7, "retry_hours": 24, "validation_block_hours":24, "validation_rate_hours":1,
 }
-IMAGE_EXT = r"\.(?:jpg|jpeg|png|webp|gif|avif|bmp|tiff?)(?:$|[\s?#])"
+IMAGE_EXT = r"\.(?:jpg|jpeg|png|webp|gif|avif|bmp|tiff?|heic|heif|svg|dng|cr2|cr3|nef|arw|raf|orf|rw2|apng|jxl)(?=$|[\s?#)\]])"
 NON_MEDIA_EXT = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|odt|ods|odp|rtf|txt|csv|tsv|epub|mobi|zip|rar|7z|tar|gz|bz2|xz|exe|msi|apk|iso|dmg|deb|rpm|mp3|wav|flac|aac|m4a|opus)$",re.I)
 NON_MEDIA_TYPES={"application/pdf","application/msword","application/vnd.ms-excel","application/vnd.ms-powerpoint","application/rtf","text/rtf","text/csv","text/tab-separated-values","application/zip","application/x-zip-compressed","application/x-rar-compressed","application/vnd.rar","application/x-7z-compressed","application/x-tar","application/gzip","application/x-msdownload","application/vnd.android.package-archive","application/epub+zip"}
-VIDEO_EXT = r"\.(?:mp4|m4v|webm|mov|mkv|avi|mpeg|mpg)(?:$|[\s?#])"
+VIDEO_EXT = r"\.(?:mp4|m4v|webm|mov|mkv|avi|mpeg|mpg|wmv|flv|3gp|3g2|ogv|mts|m2ts|vob|ts)(?=$|[\s?#)\]])"
 # Positive publication/rights signals. A search-index entry alone is not consent.
 PUBLIC_SIGNAL = re.compile(r"\b(?:creative commons|cc[- ]by(?:[- ]sa)?|cc0|public domain|dom[ií]nio p[uú]blico|dominio publico|openly licensed|open access|official public|published for public|public gallery|galeria p[uú]blica|galer[ií]a p[uú]blica|public photo (?:album|collection)|public video collection|free to reuse|licensed media)\b", re.I)
 MEDIA_WORDS = re.compile(r"\b(?:photo(?:s|graphy|graphs)?|image[s]?|foto[s]?|imagen(?:es)?|image[ns]?|imagens|picture[s]?|video[s]?|v[ií]deo[s]?|gallery|galeria)\b", re.I)
 BLOCK_SIGNAL = re.compile(r"\b(?:private|confidential|leaked|nonconsensual|revenge porn|privad[oa]s?|confidencial|vazad[oa]s?|leak[s]?)\b", re.I)
+
+# Supplemental queries retain independent pagination and never replace the broad query.
+SEARCH_PROFILES={"image":'("jpg" OR "jpeg" OR "png" OR "webp" OR "gif" OR "heic")',
+                 "video":'("mp4" OR "mov" OR "webm" OR "mkv" OR "avi")'}
+CATEGORIES={"photo":"Fotografia","screenshot":"Captura de tela","illustration":"Ilustração","animation":"Animação",
+            "image":"Imagem","video":"Vídeo","recording":"Gravação","clip":"Clipe","folder":"Pasta",
+            "document":"Documento (indício)","audio":"Áudio (indício)","archive":"Arquivo compactado (indício)",
+            "software":"Software (indício)","unknown":"Não identificado"}
+
+def split_target(target):
+    prefix,_,profile=target.partition("|")
+    return prefix,profile
+
+def search_targets(cfg):
+    prefixes=list(dict.fromkeys(p for d in cfg["domains"] for p in cfg["search_prefixes"][d]))
+    return prefixes+[p+"|"+profile for profile in cfg.get("search_profiles",[]) for p in prefixes]
+
+def classification(title,url="",snippet="",name="",mime="",kind=None):
+    """Heuristics, not proof of availability or ownership. Prefer MIME and actual filename."""
+    mime=(mime or "").lower().split(";",1)[0]
+    path=urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    def hint(value):
+        for pattern,typ in ((IMAGE_EXT,"image"),(VIDEO_EXT,"video")):
+            m=re.search(pattern,value,re.I)
+            if m: return typ,m.group(0).lstrip(".").lower()
+        m=re.search(r"\.(pdf|docx?|xlsx?|pptx?|odt|txt|csv|epub|mp3|wav|flac|aac|m4a|opus|zip|rar|7z|tar|gz|exe|msi|apk|iso|dmg|deb|rpm)(?=$|[\s?#)\]])",value,re.I)
+        if m:
+            ext=m.group(1).lower()
+            group="audio" if ext in ("mp3","wav","flac","aac","m4a","opus") else "archive" if ext in ("zip","rar","7z","tar","gz") else "software" if ext in ("exe","msi","apk","iso","dmg","deb","rpm") else "document"
+            return group,ext
+        return None,""
+    actual_kind="image" if mime.startswith("image/") else "video" if mime.startswith("video/") else "folder" if kind=="folder" else None
+    detected,fmt,source=None,"",""
+    for value,label in ((name,"Nome do provedor"),(path,"Extensão da URL"),(title,"Título"),(snippet,"Descrição da busca")):
+        result,ext=hint(value)
+        if result and (not actual_kind or result==actual_kind):
+            detected,fmt,source=result,ext,label
+            break
+    if actual_kind:
+        detected=actual_kind
+        if mime.startswith(("image/","video/")):
+            fmt=mime.split("/",1)[1].replace("x-","").replace("+xml","")
+            source="MIME"
+        else: source="Metadados do provedor"
+    elif kind in ("image","video"):
+        if detected!=kind: fmt,source="","Tipo informado"
+        detected=kind
+        source=source or "Tipo informado"
+    label_text=(name+" "+title).replace("_"," ")
+    if not detected:
+        for typ,pattern in (("video",r"\b(?:videos?|v[ií]deos?|recording|grava[cç][aã]o|screencast|timelapse|trailer|clip)\b"),
+                            ("image",r"\b(?:photos?|photography|fotos?|fotografias?|screenshots?|capturas? de tela|ilustra[cç][aã]o|illustration|images?|imagens?|picture[s]?)\b")):
+            if re.search(pattern,label_text,re.I): detected,source=typ,"Título/nome";break
+        if not detected and MEDIA_WORDS.search(snippet):
+            detected="video" if re.search(r"\b(?:videos?|v[ií]deos?)\b",snippet,re.I) else "image"
+            source="Descrição da busca"
+    category=detected or "unknown"
+    if detected=="image":
+        if re.search(r"\b(?:screenshots?|screen[ _-]?capture|captura[s]? de tela|print[ _-]?screen)\b",label_text,re.I): category="screenshot"
+        elif fmt in ("gif","apng") or re.search(r"\b(?:animation|anima[cç][aã]o|animated|animado)\b",label_text,re.I): category="animation"
+        elif fmt=="svg" or re.search(r"\b(?:illustration|ilustra[cç][aã]o|vector|vetor|wallpaper|artwork|desenho)\b",label_text,re.I): category="illustration"
+        elif re.search(r"\b(?:photo[s]?|photography|foto[s]?|fotografia[s]?)\b|(?:^|[ _-])(?:IMG|DSC|DSCF|PXL)[ _-]?\d",label_text,re.I) or fmt in ("dng","cr2","cr3","nef","arw","raf","orf","rw2"): category="photo"
+    elif detected=="video":
+        if re.search(r"\b(?:recording|grava[cç][aã]o|screencast|screen[ _-]?record|timelapse)\b",label_text,re.I): category="recording"
+        elif re.search(r"\b(?:clip[s]?|clipe[s]?|trailer[s]?)\b",label_text,re.I): category="clip"
+        elif re.search(r"\b(?:animation|anima[cç][aã]o|animated)\b",label_text,re.I): category="animation"
+    return {"kind":detected if detected in ("image","video","folder") else "unknown","category":category,"file_format":fmt,"classification_source":source or "Sem indícios"}
+
+def update_classification(db,mid,confirmed_kind=None):
+    row=db.execute("SELECT * FROM media WHERE id=?",(mid,)).fetchone()
+    if not row: return
+    # Only use confirmed type from provider or manually informed type, not old guesses.
+    kind=confirmed_kind or (row["kind"] if row["source"]=="manual" or row["metadata_mime"].startswith(("image/","video/")) or row["kind"]=="folder" else None)
+    result=classification(row["title"],row["url"],name=row["metadata_name"],mime=row["metadata_mime"],kind=kind)
+    if result["kind"]=="unknown" and row["kind"] in ("image","video","folder") and result["category"]=="unknown":
+        return
+    db.execute("UPDATE media SET kind=?,category=?,file_format=?,classification_source=? WHERE id=?",
+               (result["kind"],result["category"],result["file_format"],result["classification_source"],mid))
 
 def db_open(path):
     db=sqlite3.connect(path,timeout=10)
@@ -97,7 +176,7 @@ def initialize(path):
         if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
             db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
         media_columns={r["name"] for r in db.execute("PRAGMA table_info(media)")}
-        for column,definition in (("access_authorized","INTEGER NOT NULL DEFAULT 0"),("verification_result","TEXT NOT NULL DEFAULT ''"),("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER")):
+        for column,definition in (("access_authorized","INTEGER NOT NULL DEFAULT 0"),("verification_result","TEXT NOT NULL DEFAULT ''"),("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER"),("category","TEXT NOT NULL DEFAULT 'unknown'"),("file_format","TEXT NOT NULL DEFAULT ''"),("classification_source","TEXT NOT NULL DEFAULT ''")):
             if column not in media_columns: db.execute(f"ALTER TABLE media ADD COLUMN {column} {definition}")
         if "stats_json" not in {r["name"] for r in db.execute("PRAGMA table_info(search_runs)")}:
             db.execute("ALTER TABLE search_runs ADD COLUMN stats_json TEXT NOT NULL DEFAULT '{}'")
@@ -113,6 +192,11 @@ def initialize(path):
             db.execute("UPDATE settings SET value='0' WHERE key='pages' AND value='10'")
         for k,v in DEFAULTS.items():
             db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v,ensure_ascii=False)))
+        db.execute("INSERT OR IGNORE INTO settings VALUES('next_auto_at',?)",(json.dumps(time.time()+DEFAULTS["auto_hours"]*3600),))
+        if not db.execute("SELECT 1 FROM settings WHERE key='classification_v1'").fetchone():
+            for item in db.execute("SELECT id FROM media WHERE state!='nonmedia'").fetchall(): update_classification(db,item["id"])
+            db.execute("INSERT INTO settings VALUES('classification_v1','true')")
+        db.execute("CREATE INDEX IF NOT EXISTS media_category_idx ON media(state,category)")
         db.execute("INSERT OR IGNORE INTO settings VALUES('cursor','0')")
         db.execute("INSERT OR IGNORE INTO settings VALUES('last_search','0')")
         previous=get_settings(db)
@@ -154,9 +238,10 @@ def get_settings(db):
 
 def save_settings(db, incoming):
     out={}
-    bounds={"interval_min":(15,3600),"interval_max":(15,3600),"timeout":(5,35),"pages":(0,25),"batch_pages":(1,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168),"validation_block_hours":(1,168),"validation_rate_hours":(1,168)}
+    bounds={"auto_hours":(1,168),"profile_pages":(1,15),"interval_min":(15,3600),"interval_max":(15,3600),"timeout":(5,35),"pages":(0,25),"batch_pages":(1,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168),"validation_block_hours":(1,168),"validation_rate_hours":(1,168)}
+    previous=get_settings(db)
     for k,(lo,hi) in bounds.items():
-        v=incoming.get(k,DEFAULTS[k])
+        v=incoming.get(k,previous.get(k,DEFAULTS[k]))
         if type(v) is not int or not lo<=v<=hi: raise ValueError(f"{k}: informe {lo}–{hi}")
         out[k]=v
     if out["interval_min"]>out["interval_max"]: raise ValueError("O intervalo mínimo não pode superar o máximo.")
@@ -190,6 +275,14 @@ def save_settings(db, incoming):
             if value not in parsed: parsed.append(value)
         prefixes[domain]=parsed
     out["search_prefixes"]=prefixes
+    auto=incoming.get("auto_search",previous.get("auto_search",True))
+    if type(auto) is not bool: raise ValueError("Agendamento inválido")
+    profiles=incoming.get("search_profiles",previous.get("search_profiles",[]))
+    if not isinstance(profiles,list) or any(not isinstance(p,str) or p not in SEARCH_PROFILES for p in profiles): raise ValueError("Perfis inválidos")
+    out["auto_search"]=auto
+    out["search_profiles"]=list(dict.fromkeys(profiles))
+    if auto!=previous.get("auto_search") or out["auto_hours"]!=previous.get("auto_hours"):
+        db.execute("UPDATE settings SET value=? WHERE key='next_auto_at'",(json.dumps(time.time()+out["auto_hours"]*3600),))
     for k,v in out.items():
         db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(k,json.dumps(v,ensure_ascii=False)))
     return out
@@ -256,12 +349,8 @@ def search_domain_match(domain,host):
     return host==domain or (host in HOSTS and domain in HOSTS and HOSTS[host]==HOSTS[domain] and host.removeprefix("www.")==domain.removeprefix("www."))
 
 def classify(title,url):
-    text=title+" "+urllib.parse.urlsplit(url).path
-    if re.search(IMAGE_EXT,text,re.I): return "image"
-    if re.search(VIDEO_EXT,text,re.I): return "video"
-    if re.search(r"\b(?:video[s]?|v[ií]deo[s]?)\b",title,re.I): return "video"
-    if MEDIA_WORDS.search(title): return "image"
-    return None
+    kind=classification(title,url)["kind"]
+    return kind if kind!="unknown" else None
 
 def generic_provider_url(url):
     """Ignore service navigation, not an unknown but potentially valid share link."""
@@ -298,11 +387,12 @@ def candidate_from_result(row,domain):
     snippet=str(row.get("content") or "")[:800]
     text=title+" "+snippet
     if BLOCK_SIGNAL.search(text): return None
-    kind=classify(title,url) or "unknown"
+    info=classification(title,url,snippet)
+    kind=info["kind"]
     state="awaiting" if PUBLIC_SIGNAL.search(text) else "triage"
     # Avoid exposing raw share URLs embedded in a search-engine title.
     if state=="triage": title=re.sub(r"https?://[^\s]+","[link omitido]",title,flags=re.I)
-    return {"url":url,"title":title.strip() or "Mídia", "kind":kind,"provider":HOSTS[urllib.parse.urlsplit(url).hostname],"domain":domain,"state":state,"thumbnail_url":normalize_thumbnail(row.get("thumbnail") or row.get("thumbnail_url"),url) if state=="awaiting" else ""}
+    return {**info,"url":url,"title":title.strip() or "Mídia", "kind":kind,"provider":HOSTS[urllib.parse.urlsplit(url).hostname],"domain":domain,"state":state,"thumbnail_url":normalize_thumbnail(row.get("thumbnail") or row.get("thumbnail_url"),url) if state=="awaiting" else ""}
 
 def non_media_extension(url):
     # Only an explicit path suffix, not words in a title or an unknown sharing URL.
@@ -353,6 +443,11 @@ def record_results(db,domain,rows):
             else:
                 triage+=inserted
                 duplicates+=1-inserted
+            if inserted or (state=="awaiting" and promoted):
+                db.execute("UPDATE media SET category=?,file_format=?,classification_source=? WHERE url=?",(c["category"],c["file_format"],c["classification_source"],c["url"]))
+            elif c["category"]!="unknown":
+                db.execute("UPDATE media SET kind=?,category=?,file_format=?,classification_source=? WHERE url=? AND source='search' AND state IN ('triage','awaiting') AND checked IS NULL AND category='unknown'",
+                           (c["kind"],c["category"],c["file_format"],c["classification_source"],c["url"]))
             if c["thumbnail_url"]:
                 db.execute("UPDATE media SET thumbnail_url=? WHERE url=? AND thumbnail_url=''",(c["thumbnail_url"],c["url"]))
         else: unqualified+=1
@@ -369,6 +464,9 @@ def add_manual(db,url,title,kind,authorized,thumbnail=""):
     thumb=normalize_thumbnail(thumbnail,url)
     if thumbnail and not thumb: raise ValueError("Informe um link HTTPS de miniatura do mesmo provedor.")
     db.execute("INSERT INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'manual','approved',?,?) ON CONFLICT(url) DO UPDATE SET state='approved',title=excluded.title,kind=excluded.kind,detail='',thumbnail_url=CASE WHEN excluded.thumbnail_url='' THEN media.thumbnail_url ELSE excluded.thumbnail_url END",(url,host,HOSTS[host],title,kind,time.time(),thumb))
+
+    mid=db.execute("SELECT id FROM media WHERE url=?",(url,)).fetchone()[0]
+    update_classification(db,mid)
 
 def authorize_triage(db,mid,authorized=False):
     if authorized is not True: raise ValueError("Confirme a autorização para consultar este link.")
@@ -410,7 +508,7 @@ def begin_search(db):
     existing=active_search(db)
     if existing: return existing
     cfg=get_settings(db)
-    domains=list(dict.fromkeys(p for d in cfg["domains"] for p in cfg["search_prefixes"][d]))
+    domains=search_targets(cfg)
     cursor=cfg.get("cursor",0)%len(domains)
     now=time.time()
     rid=db.execute("INSERT INTO search_runs(phase,config,created,updated) VALUES('collecting',?,?,?)",
@@ -459,7 +557,8 @@ def save_search_page(db,rid,target,data,cfg):
     empty=target["empty"]+1 if not urls or repeated else 0
     exhausted=empty>=cfg["empty_pages"]
     collected=target["collected"]+1
-    done=exhausted or (cfg["pages"]>0 and collected>=cfg["pages"])
+    limit=cfg.get("profile_pages",3) if split_target(domain)[1] else cfg["pages"]
+    done=exhausted or (limit>0 and collected>=limit)
     db.execute("UPDATE search_targets SET next_page=?,collected=?,empty=?,done=?,retry_at=0,failures=0,last_error='' WHERE run_id=? AND domain=?",
                (page+1,collected,empty,int(done),rid,domain))
     db.execute("UPDATE checkpoints SET page=?,empty=?,done=?,checked=? WHERE domain=?",
@@ -479,7 +578,7 @@ def process_search_page(db,rid):
     row=db.execute("SELECT p.* FROM search_pages p JOIN search_targets t ON t.run_id=p.run_id AND t.domain=p.domain WHERE p.run_id=? AND p.processed=0 ORDER BY t.seq,p.page LIMIT 1",(rid,)).fetchone()
     if not row: return False
     payload=json.loads(row["payload"])
-    counts=record_results(db,row["domain"],payload)
+    counts=record_results(db,split_target(row["domain"])[0],payload)
     counts["invalid"]+=max(0,row["result_count"]-len(payload))
     db.execute("UPDATE search_pages SET processed=1,payload=NULL WHERE run_id=? AND domain=? AND page=?",(rid,row["domain"],row["page"]))
     stats=json.loads(run["stats_json"])
@@ -502,10 +601,12 @@ def search_history(db):
 def finish_search(db,rid):
     db.execute("UPDATE search_runs SET phase='complete',updated=? WHERE id=?",(time.time(),rid))
     db.execute("DELETE FROM search_runs WHERE phase='complete' AND id NOT IN (SELECT id FROM search_runs WHERE phase='complete' ORDER BY id DESC LIMIT 10)")
-    log(db,"search","Rodada manual concluída.")
+    log(db,"search","Rodada concluída.")
 
 def guard_search(cfg,domain,page):
-    params={"q":"site:"+("https://"+domain if "/" in domain else domain)+(" "+cfg["terms"] if cfg["terms"] else ""),"format":"json","categories":"general","language":cfg["language"],"pageno":str(page),"safesearch":"1"}
+    domain,profile=split_target(domain)
+    terms=" ".join(t for t in (cfg["terms"],SEARCH_PROFILES.get(profile,"")) if t)
+    params={"q":"site:"+("https://"+domain if "/" in domain else domain)+(" "+terms if terms else ""),"format":"json","categories":"general","language":cfg["language"],"pageno":str(page),"safesearch":"1"}
     if cfg["time_range"]: params["time_range"]=cfg["time_range"]
     conn=http.client.HTTPConnection("127.0.0.1",cfg["guard_port"],timeout=cfg["timeout"])
     try:
@@ -844,6 +945,9 @@ def validate_approved(db,mid,timeout):
         db.execute("UPDATE media SET kind=?,metadata_source='HTTP HEAD',metadata_mime=? WHERE id=?",(kind,detail,mid))
     if metadata and "metadata_name" not in metadata:
         db.execute("UPDATE media SET metadata_source=? WHERE id=? AND metadata_source='' ",(metadata["metadata_source"],mid))
+    if state!="nonmedia":
+        confirmed=metadata.get("kind") if metadata else None
+        update_classification(db,mid,confirmed if confirmed in ("image","video","folder") else None)
     verification_result=state
     blocked=metadata.get("blocked") if metadata else None
     if precheck and state!="nonmedia":

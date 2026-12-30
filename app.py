@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SpiderPics manual dashboard."""
+"""SpiderPics dashboard."""
 import argparse
 import getpass
 import hashlib
@@ -153,12 +153,12 @@ def run_discovery():
                 with core.db_open(DB) as db:
                     if not core.process_search_page(db,rid):
                         core.finish_search(db,rid)
-                        set_job(message="Rodada manual concluída.")
+                        set_job(message="Rodada concluída.")
                         return
         log_activity("search","Busca pausada; páginas salvas preservadas.")
-        set_job(message="Pausada. Continue manualmente.")
+        set_job(message="Pausada. Retomada manual ou na próxima execução agendada.")
     except Exception:
-        log_activity("warning","Falha na operação manual; páginas e posição já gravadas preservadas.")
+        log_activity("warning","Falha na operação; páginas e posição já gravadas preservadas.")
         set_job(message="Falha na operação. Consulte os registros.")
     finally:
         set_job(running=False,wait_until=0)
@@ -168,17 +168,44 @@ def recover_search():
         pending=core.active_search(db)
         if pending:
             log= "Tratamento pendente" if pending["phase"]=="processing" else "Coleta pendente"
-            core.log(db,"system",f"Rodada {pending['id']} recuperada. {log}; aguardando retomada manual.")
-            set_job(running=False,domain=None,page=None,message=log+". Continue manualmente.")
+            core.log(db,"system",f"Rodada {pending['id']} recuperada. {log}; aguardando retomada manual ou agendada.")
+            set_job(running=False,domain=None,page=None,message=log+". Retomada manual ou agendada.")
         else:
-            core.log(db,"system","Serviço iniciado. Aguardando operação manual.")
+            core.log(db,"system","Serviço iniciado. Aguardando operação manual ou agendada.")
 
-def start_discovery():
+def start_discovery(automatic=False,now=None):
+    now=time.time() if now is None else now
     with JOB_LOCK:
-        if JOB["running"]: raise ValueError("Já existe uma busca em execução.")
+        with core.db_open(DB) as db:
+            cfg=core.get_settings(db)
+            if automatic and (not cfg["auto_search"] or cfg["next_auto_at"]>now): return False
+            if JOB["running"]:
+                if not automatic: raise ValueError("Já existe uma busca em execução.")
+                save_key(db,"next_auto_at",now+cfg["auto_hours"]*3600)
+                core.log(db,"search","Agendamento: busca já em execução; próximo ciclo agendado sem duplicar workers.")
+                return False
+            save_key(db,"next_auto_at",now+cfg["auto_hours"]*3600)
+            if automatic: core.log(db,"search","Agendamento: iniciando busca e verificação.")
         STOP.clear()
-        JOB.update(running=True,message="Preparando consulta.")
+        JOB.update(running=True,message="Preparando consulta.",wait_until=0,wait_reason="")
         threading.Thread(target=run_discovery,daemon=True).start()
+        return True
+
+def start_cycle(automatic=False,now=None):
+    if not start_discovery(automatic,now): return False
+    with VALIDATION_JOB_LOCK: validation_running=VALIDATION_JOB["running"]
+    if not validation_running:
+        try: start_validation()
+        except ValueError: log_activity("validation","Verificação individual em andamento; inicie o worker após a conclusão.")
+    return True
+
+def scheduler_loop():
+    while True:
+        try: start_cycle(automatic=True)
+        except Exception as exc:
+            try: log_activity("warning",f"Falha no agendamento ({type(exc).__name__}); nova checagem em 30s.")
+            except sqlite_error(): pass
+        time.sleep(30)
 
 def set_validation_job(**values):
     with VALIDATION_JOB_LOCK: VALIDATION_JOB.update(values)
@@ -212,7 +239,7 @@ def validate_one(mid,allow_candidate=False):
 
 def run_validation():
     try:
-        log_activity("validation","Worker de verificação iniciado manualmente.")
+        log_activity("validation","Worker de verificação iniciado.")
         last_wait=None
         while not VALIDATION_STOP.is_set():
             with core.db_open(DB) as db:
@@ -271,7 +298,7 @@ def snapshot():
         media_types={r["kind"]:r["n"] for r in db.execute("SELECT kind,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY kind")}
         active=core.active_search(db)
         cfg=core.get_settings(db)
-        targets={p for d in cfg["domains"] for p in cfg["search_prefixes"][d]}
+        targets=set(core.search_targets(cfg))
         if active: targets.update(r["domain"] for r in db.execute("SELECT domain FROM search_targets WHERE run_id=?",(active["id"],)))
         checkpoints=[dict(r) for r in db.execute("SELECT * FROM checkpoints ORDER BY domain") if r["domain"] in targets]
         if active:
@@ -296,7 +323,7 @@ def snapshot():
     if validation.get("running") and validation.get("wait_until"):
         remaining=max(0,validation["wait_until"]-time.time())
         validation["message"]=f"Aguardando {remaining:.0f}s (intervalo sorteado: {validation.get('wait_delay',0)}s)."
-    return {"validation":validation,"validation_events":validation_events,"validation_queue":queue,"validation_blocks":blocks,"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches,"blacklist_count":blacklist_count}
+    return {"schedule":{"enabled":cfg["auto_search"],"hours":cfg["auto_hours"],"next_at":cfg["next_auto_at"]},"validation":validation,"validation_events":validation_events,"validation_queue":queue,"validation_blocks":blocks,"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches,"blacklist_count":blacklist_count}
 
 def session_id(handler):
     cookie=SimpleCookie()
@@ -521,7 +548,7 @@ class Handler(BaseHTTPRequestHandler):
             files={"/":("index.html","text/html; charset=utf-8"),"/app.js":("app.js","text/javascript; charset=utf-8"),"/style.css":("style.css","text/css; charset=utf-8")}
             name,ctype=files[route.path]
             self.response(200,(ROOT/"static"/name).read_bytes(),ctype); return
-        if route.path=="/healthz": self.response(200,{"ok":True,"manual_only":True}); return
+        if route.path=="/healthz": self.response(200,{"ok":True}); return
         sid=session_id(self)
         if not sid: self.response(401,{"error":"Entre para acessar."}); return
         try:
@@ -541,9 +568,11 @@ class Handler(BaseHTTPRequestHandler):
                 term=p.get("q","")[:100]
                 kind=p.get("kind","")
                 if kind not in ("","image","video","unknown","folder"): raise ValueError("Tipo inválido")
+                category=p.get("category","")
+                if category and category not in core.CATEGORIES: raise ValueError("Categoria inválida")
                 with core.db_open(DB) as db:
-                    where=f"state IN {state} AND (title LIKE ? OR provider LIKE ?)"+(" AND kind=?" if kind else "")
-                    args=("%"+term+"%","%"+term+"%")+((kind,) if kind else ())
+                    where=f"state IN {state} AND (title LIKE ? OR provider LIKE ? OR metadata_name LIKE ? OR file_format LIKE ?)"+(" AND kind=?" if kind else "")+(" AND category=?" if category else "")
+                    args=("%"+term+"%",)*4+((kind,) if kind else ())+((category,) if category else ())
                     total=db.execute("SELECT count(*) FROM media WHERE "+where,args).fetchone()[0]
                     items=[dict(r) for r in db.execute("SELECT * FROM media WHERE "+where+" ORDER BY id DESC LIMIT 30 OFFSET ?",args+((page-1)*30,))]
                 # Review records expose only metadata, not raw links, until authorization.
@@ -577,11 +606,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/api/viewer/start","/api/viewer/action","/api/viewer/close"):
                 self.serve_viewer(path.rsplit("/",1)[-1],body,sid); return
             if path=="/api/start":
-                start_discovery()
-                with VALIDATION_JOB_LOCK: validation_running=VALIDATION_JOB["running"]
-                if not validation_running:
-                    try: start_validation()
-                    except ValueError: log_activity("validation","Verificação individual em andamento; inicie o worker após a conclusão.")
+                start_cycle()
             elif path=="/api/pause":
                 STOP.set()
                 log_activity("search","Pausa solicitada.")
@@ -684,6 +709,7 @@ def main():
     if not AUTH.exists(): raise SystemExit("Configure a senha antes de iniciar.")
     core.initialize(DB)
     recover_search()
+    threading.Thread(target=scheduler_loop,daemon=True).start()
     serve_interfaces(BIND_IPS,PORT)
 
 if __name__=="__main__": main()

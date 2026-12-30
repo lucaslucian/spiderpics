@@ -9,6 +9,8 @@ class Tests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory()
         self.path=Path(self.tmp.name)/"db.sqlite"
         core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            db.execute("UPDATE settings SET value='[]' WHERE key='search_profiles'")
     def tearDown(self): self.tmp.cleanup()
     def test_multiple_bind_addresses(self):
         self.assertEqual(app.parse_bind_addresses("127.0.0.1, 192.168.10.5,100.64.1.2,127.0.0.1"),
@@ -466,6 +468,14 @@ class Tests(unittest.TestCase):
         params=urllib.parse.parse_qs(urllib.parse.urlsplit(requests[1]).query)
         self.assertEqual(params["q"],["site:https://drive.google.com/file/d/"])
         self.assertEqual(params["time_range"],["month"])
+        responses.extend([(200,{"allowed":["bing"],"providers":[]}),(200,{"results":[]})])
+        with patch.object(core.http.client,"HTTPConnection",Conn):
+            core.guard_search(dict(core.DEFAULTS),"drive.google.com/file/d/|image",2)
+        params=urllib.parse.parse_qs(urllib.parse.urlsplit(requests[-1]).query)
+        self.assertEqual(params["q"],["site:https://drive.google.com/file/d/ "+core.SEARCH_PROFILES["image"]])
+        self.assertEqual(params["pageno"],["2"])
+        self.assertEqual(params["time_range"],["month"])
+
     def test_pixeldrain_metadata_and_preview_without_media_fetch(self):
         url="https://pixeldrain.com/u/abc123"
         payload={"success":True,"id":"abc123","name":"photo.png","size":321,"mime_type":"image/png","thumbnail_href":"/file/abc123/thumbnail","can_download":True}
@@ -666,7 +676,7 @@ class Tests(unittest.TestCase):
             messages=[r[0] for r in db.execute("SELECT message FROM activity ORDER BY id")]
             self.assertTrue(any("consultando SearXNG Guard" in m for m in messages))
             self.assertTrue(any("1 resultados" in m for m in messages))
-            self.assertEqual(messages[-1],"Rodada manual concluída.")
+            self.assertEqual(messages[-1],"Rodada concluída.")
         self.assertFalse(app.JOB["running"])
     def test_treatment_per_page_and_resume_after_restart(self):
         with core.db_open(self.path) as db:
@@ -812,6 +822,66 @@ class Tests(unittest.TestCase):
         with core.db_open(self.path) as db:
             self.assertIsNone(core.next_validation_item(db,cfg,now=107199))
             self.assertIsNotNone(core.next_validation_item(db,cfg,now=107201))
+    def test_daily_schedule_persists_and_skips_overlap(self):
+        now=time.time()
+        with core.db_open(self.path) as db:
+            cfg=core.get_settings(db)
+            self.assertTrue(cfg["auto_search"])
+            self.assertEqual(cfg["auto_hours"],24)
+            self.assertAlmostEqual(cfg["next_auto_at"],now+86400,delta=2)
+            db.execute("UPDATE settings SET value=? WHERE key='next_auto_at'",(json.dumps(now-1),))
+        with patch.object(app,"DB",self.path),patch.object(app,"JOB",{"running":False}),patch.object(app,"start_validation") as validation,patch.object(app.threading,"Thread") as threads:
+            self.assertTrue(app.start_cycle(automatic=True,now=now))
+            threads.return_value.start.assert_called_once()
+            validation.assert_called_once()
+            self.assertFalse(app.start_cycle(automatic=True,now=now+10))
+            # A due tick with an existing job must not make a second worker.
+            self.assertFalse(app.start_cycle(automatic=True,now=now+86400))
+            self.assertEqual(threads.call_count,1)
+            core.initialize(self.path)
+            with core.db_open(self.path) as db:
+                self.assertEqual(core.get_settings(db)["next_auto_at"],now+2*86400)
+                core.save_settings(db,{"auto_search":False})
+            app.JOB["running"]=False
+            self.assertFalse(app.start_cycle(automatic=True,now=now+3*86400))
+            self.assertEqual(threads.call_count,1)
+            self.assertTrue(app.start_cycle(automatic=False,now=now+3*86400))
+
+    def test_profiles_independent_pagination(self):
+        with core.db_open(self.path) as db:
+            cfg=core.save_settings(db,{"domains":["drive.google.com"],"search_profiles":["image","video"],"profile_pages":1,"pages":2})
+            run=core.begin_search(db)
+            self.assertEqual(core.search_targets(cfg),["drive.google.com/file/d/","drive.google.com/file/d/|image","drive.google.com/file/d/|video"])
+            target=core.next_search_target(db,run["id"],cfg)
+            core.save_search_page(db,run["id"],target,{"results":[{"url":"https://drive.google.com/file/d/a","title":"IMG_123.jpg"}]},cfg)
+            target=core.next_search_target(db,run["id"],cfg)
+            self.assertEqual(target["next_page"],2)
+            core.save_search_page(db,run["id"],target,{"results":[{"url":"https://drive.google.com/file/d/b","title":"video.mp4"}]},cfg)
+            for profile in ("image","video"):
+                target=core.next_search_target(db,run["id"],cfg)
+                self.assertEqual((core.split_target(target["domain"])[1],target["next_page"]),(profile,1))
+                core.save_search_page(db,run["id"],target,{"results":[{"url":"https://drive.google.com/file/d/c","title":"Screenshot.png"}]},cfg)
+            self.assertIsNone(core.next_search_target(db,run["id"],cfg))
+            while core.process_search_page(db,run["id"]): pass
+            self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],3)
+            self.assertEqual(db.execute("SELECT category FROM media WHERE title='Screenshot.png'").fetchone()[0],"screenshot")
+
+    def test_category_classification_and_metadata_priority(self):
+        examples=[("IMG_1234.HEIC","photo"),("Screenshot_2026.png","screenshot"),("Vector.svg","illustration"),("Loop.gif","animation"),("Screen recording.mov","recording"),("Trailer.webm","clip"),("Manual.pdf","document")]
+        # Underscores are normal separators in camera and screenshot filenames.
+        for title,category in examples:
+            with self.subTest(title=title):
+                self.assertEqual(core.classification(title)["category"],category)
+        self.assertEqual(core.classification("Unknown","",snippet="example video.mp4")["kind"],"video")
+        info=core.classification("misleading video.mp4",name="Screenshot.png",mime="image/png")
+        self.assertEqual((info["kind"],info["category"],info["file_format"],info["classification_source"]),("image","screenshot","png","MIME"))
+        with core.db_open(self.path) as db:
+            row={"url":"https://drive.google.com/file/d/z","title":"Unknown"}
+            core.record_results(db,"drive.google.com",[row])
+            core.record_results(db,"drive.google.com",[{**row,"content":"example video.mp4"}])
+            item=db.execute("SELECT * FROM media").fetchone()
+            self.assertEqual((item["category"],item["state"],item["access_authorized"]),("video","triage",0))
+
     def test_unavailable_engines_preserve_checkpoint(self):
         with core.db_open(self.path) as db:
             core.save_settings(db,{"domains":["drive.google.com","gofile.io"],"pages":1})

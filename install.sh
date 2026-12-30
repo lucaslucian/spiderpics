@@ -72,7 +72,7 @@ if [ ! -f /var/lib/spiderpics/auth.json ]; then
 fi
 cat > /etc/systemd/system/spiderpics.service <<'UNIT'
 [Unit]
-Description=SpiderPics manual media discovery
+Description=SpiderPics media discovery
 After=network-online.target searxng-guard.service
 Wants=network-online.target
 
@@ -105,13 +105,13 @@ import urllib.request,sys,json
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 for address in sys.argv[1].split(','):
     with opener.open('http://'+address+':'+sys.argv[2]+'/healthz',timeout=2) as r:
-        if not json.load(r).get('manual_only'): raise SystemExit(1)
+        if not json.load(r).get('ok'): raise SystemExit(1)
 PY
     then
         printf "SpiderPics disponível em:\n"
         IFS=, read -ra addresses <<< "$bind"
         for address in "${addresses[@]}"; do echo "http://$address:$port"; done
-        echo "Operação manual. Nenhuma busca foi iniciada."
+        echo "Agendamento disponível no dashboard (padrão: 24 horas)."
         if [ -f /opt/spiderpics-app/viewer/.env ]; then bash install-viewer.sh; fi
         exit 0
     fi
