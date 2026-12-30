@@ -52,8 +52,8 @@ SEARCH_PREFIXES = {
     "drive.proton.me": ("drive.proton.me/urls/",),
 }
 DEFAULTS = {
-    "interval_min": 30, "interval_max": 40, "timeout": 35, "pages": 0, "empty_pages": 2,
-    "language": "all", "time_range": "", "guard_port": 8890,
+    "interval_min": 30, "interval_max": 40, "timeout": 35, "pages": 15, "batch_pages": 5, "empty_pages": 2,
+    "language": "all", "time_range": "month", "guard_port": 8890,
     "domains": SEARCH_DOMAINS.copy(), "terms": "", "search_prefixes": {k:list(v) for k,v in SEARCH_PREFIXES.items()},
     "validation_timeout": 20, "recheck_days": 7, "retry_hours": 24, "validation_block_hours":24, "validation_rate_hours":1,
 }
@@ -132,13 +132,26 @@ def initialize(path):
             db.execute("INSERT INTO settings VALUES('prefix_strategy_v1','true')")
             if legacy or cleared:
                 log(db,"system",f"Busca por prefixos ativada. {cleared} exclusões genéricas antigas reavaliáveis; páginas pendentes preservadas. A próxima rodada nova começa do início.")
+        # One-time application of the requested rotation and recent-results window.
+        # Do not mix old unrestricted pages with the new 30-day queries.
+        if not db.execute("SELECT 1 FROM settings WHERE key='rotation_strategy_v1'").fetchone():
+            legacy_run=db.execute("SELECT 1 FROM search_runs LIMIT 1").fetchone()
+            for key in ("pages","batch_pages","time_range"):
+                db.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(DEFAULTS[key]),key))
+            db.execute("UPDATE search_runs SET phase=CASE WHEN EXISTS (SELECT 1 FROM search_pages p WHERE p.run_id=search_runs.id AND p.processed=0) THEN 'processing' ELSE 'complete' END,updated=? WHERE phase!='complete'",(time.time(),))
+            db.execute("DELETE FROM checkpoints")
+            db.execute("UPDATE settings SET value='0' WHERE key='cursor'")
+            db.execute("INSERT INTO settings VALUES('rotation_strategy_v1','true')")
+            if legacy_run:
+                log(db,"system","Rotação ativada: 5 páginas consecutivas, máximo de 15 por consulta e janela de 30 dias. Histórico e páginas pendentes preservados.")
+
 
 def get_settings(db):
     return {r["key"]:json.loads(r["value"]) for r in db.execute("SELECT key,value FROM settings")}
 
 def save_settings(db, incoming):
     out={}
-    bounds={"interval_min":(15,3600),"interval_max":(15,3600),"timeout":(5,35),"pages":(0,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168),"validation_block_hours":(1,168),"validation_rate_hours":(1,168)}
+    bounds={"interval_min":(15,3600),"interval_max":(15,3600),"timeout":(5,35),"pages":(0,25),"batch_pages":(1,25),"empty_pages":(1,5),"guard_port":(1024,65535),"validation_timeout":(5,30),"recheck_days":(1,365),"retry_hours":(1,168),"validation_block_hours":(1,168),"validation_rate_hours":(1,168)}
     for k,(lo,hi) in bounds.items():
         v=incoming.get(k,DEFAULTS[k])
         if type(v) is not int or not lo<=v<=hi: raise ValueError(f"{k}: informe {lo}–{hi}")
@@ -147,7 +160,7 @@ def save_settings(db, incoming):
     lang=incoming.get("language","all")
     if not isinstance(lang,str) or not re.fullmatch(r"(?:all|[a-z]{2,3}(?:-[A-Za-z]{2,4})?)",lang): raise ValueError("Idioma inválido")
     out["language"]=lang
-    tr=incoming.get("time_range","")
+    tr=incoming.get("time_range",DEFAULTS["time_range"])
     if tr not in ("","day","week","month","year"): raise ValueError("Janela temporal inválida")
     out["time_range"]=tr
     domains=incoming.get("domains",SEARCH_DOMAINS)
@@ -402,11 +415,15 @@ def begin_search(db):
     for seq,domain in enumerate(domains[cursor:]+domains[:cursor]):
         db.execute("INSERT OR IGNORE INTO checkpoints(domain) VALUES(?)",(domain,))
         row=db.execute("SELECT * FROM checkpoints WHERE domain=?",(domain,)).fetchone()
-        page,empty=(1,0) if row["done"] else (row["page"],row["empty"])
+        page,empty=(1,0) if row["done"] or cfg["pages"] or cfg["time_range"] else (row["page"],row["empty"])
         db.execute("INSERT INTO search_targets(run_id,domain,seq,next_page,empty) VALUES(?,?,?,?,?)",(rid,domain,seq,page,empty))
         db.execute("UPDATE checkpoints SET page=?,empty=?,done=0 WHERE domain=?",(page,empty,domain))
     log(db,"search",f"Rodada {rid}: coleta iniciada.")
     return active_search(db)
+
+def next_search_target(db,rid,cfg):
+    """Advance in persisted batches: lower completed batch first, then original order."""
+    return db.execute("SELECT * FROM search_targets WHERE run_id=? AND done=0 ORDER BY CAST(collected / ? AS INTEGER),seq LIMIT 1",(rid,cfg.get("batch_pages",DEFAULTS["batch_pages"]))).fetchone()
 
 def save_search_page(db,rid,target,data,cfg):
     """Persist one response and advance its position in the same durable transaction."""
@@ -431,10 +448,13 @@ def save_search_page(db,rid,target,data,cfg):
     db.execute("UPDATE search_targets SET next_page=?,collected=?,empty=?,done=? WHERE run_id=? AND domain=?",
                (page+1,collected,empty,int(done),rid,domain))
     db.execute("UPDATE checkpoints SET page=?,empty=?,done=?,checked=? WHERE domain=?",
-               (page+1,empty,int(exhausted),now,domain))
+               (page+1,empty,int(done),now,domain))
     db.execute("UPDATE search_runs SET updated=? WHERE id=?",(now,rid))
     warning_count=f" · {len(failures)} aviso"+("s" if len(failures)!=1 else "") if failures else ""
     log(db,"search",f"{domain} · página {page}: {len(rows)} resultados salvos{warning_count}.",warnings=failures)
+    batch=cfg.get("batch_pages",DEFAULTS["batch_pages"])
+    if not done and collected%batch==0 and db.execute("SELECT 1 FROM search_targets WHERE run_id=? AND domain!=? AND done=0 AND collected / ? < ? LIMIT 1",(rid,domain,batch,collected//batch)).fetchone():
+        log(db,"search",f"{domain}: lote de {batch} páginas concluído. Próxima consulta; retomada na página {page+1}.")
 
 def process_search_page(db,rid):
     """Commit catalog changes and completion marker together; replay after rollback is safe."""

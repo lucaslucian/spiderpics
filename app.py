@@ -88,7 +88,7 @@ def run_discovery():
             rid,phase=run["id"],run["phase"]
             cfg=json.loads(run["config"])
         # Finish old durable pages once, then start the new prefix round on this manual click.
-        while phase=="processing" and "search_prefixes" not in cfg and not STOP.is_set():
+        while phase=="processing" and ("search_prefixes" not in cfg or "batch_pages" not in cfg) and not STOP.is_set():
             set_job(domain=None,page=None,message="Tratando páginas restantes da rodada anterior.")
             with core.db_open(DB) as db:
                 if core.process_search_page(db,rid): continue
@@ -104,7 +104,7 @@ def run_discovery():
                 set_job(message="Página salva tratada; candidatos liberados.")
             if STOP.is_set(): break
             with core.db_open(DB) as db:
-                target=db.execute("SELECT * FROM search_targets WHERE run_id=? AND done=0 ORDER BY seq LIMIT 1",(rid,)).fetchone()
+                target=core.next_search_target(db,rid,cfg)
                 if target is None:
                     db.execute("UPDATE search_runs SET phase='processing',updated=? WHERE id=?",(time.time(),rid))
                     core.log(db,"search",f"Rodada {rid}: coleta completa. Finalizando tratamento local.")

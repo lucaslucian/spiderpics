@@ -292,6 +292,55 @@ class Tests(unittest.TestCase):
             handler.serve_viewer("start",{"id":mid},"session")
             rpc.assert_not_called()
             self.assertEqual(response.call_args.args[0],429)
+    def test_rotate_five_pages_resume_and_cap_at_fifteen(self):
+        with core.db_open(self.path) as db:
+            cfg=core.save_settings(db,{"domains":["drive.google.com","gofile.io"]})
+            self.assertEqual((cfg["batch_pages"],cfg["pages"],cfg["time_range"]),(5,15,"month"))
+            with self.assertRaises(ValueError): core.save_settings(db,{"batch_pages":0})
+        calls=[]
+        def response(cfg,domain,page):
+            self.assertEqual(cfg["time_range"],"month")
+            calls.append((domain,page))
+            if len(calls)==7: app.STOP.set()
+            return {"results":[{"url":f"https://{domain}{page}","title":"Public gallery photo.jpg","content":"Creative Commons"}],"unresponsive_engines":[]}
+        app.STOP.clear()
+        with patch.object(app,"DB",self.path),patch.object(core,"guard_search",side_effect=response),patch.object(app.STOP,"wait",return_value=False):
+            app.run_discovery()
+            with core.db_open(self.path) as db:
+                steps=db.execute("SELECT collected FROM search_targets ORDER BY seq").fetchall()
+                self.assertEqual([r[0] for r in steps],[5,2])
+            core.initialize(self.path)
+            app.STOP.clear()
+            app.run_discovery()
+        expected=[(d,p) for start in (1,6,11) for d in ("drive.google.com/file/d/","gofile.io/d/") for p in range(start,start+5)]
+        self.assertEqual(calls,expected)
+        with core.db_open(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=1").fetchone()[0],30)
+            self.assertEqual([tuple(r) for r in db.execute("SELECT collected,done FROM search_targets ORDER BY seq")],[(15,1),(15,1)])
+            run=core.begin_search(db)
+            self.assertEqual([r[0] for r in db.execute("SELECT next_page FROM search_targets WHERE run_id=? ORDER BY seq",(run["id"],))],[1,1])
+    def test_rotation_migration_keeps_old_pages_and_catalog(self):
+        with core.db_open(self.path) as db:
+            db.execute("DELETE FROM settings WHERE key='rotation_strategy_v1'")
+            cfg=core.save_settings(db,{"domains":["drive.google.com"],"pages":0,"time_range":""})
+            run=core.begin_search(db)
+            target=db.execute("SELECT * FROM search_targets").fetchone()
+            core.save_search_page(db,run["id"],target,{"results":[{"url":"https://drive.google.com/file/d/old","title":"Public gallery"}]},cfg)
+            cfg.pop("batch_pages")
+            db.execute("UPDATE search_runs SET config=?",(json.dumps(cfg),))
+            core.add_manual(db,"https://drive.google.com/file/d/manual","My photo","image",True)
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            self.assertEqual(core.active_search(db)["phase"],"processing")
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE payload IS NOT NULL AND processed=0").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM media WHERE state='approved'").fetchone()[0],1)
+            cfg=core.get_settings(db)
+            self.assertEqual((cfg["batch_pages"],cfg["pages"],cfg["time_range"]),(5,15,"month"))
+            core.save_settings(db,{"domains":["drive.google.com"],"batch_pages":3,"pages":12,"time_range":"week"})
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            cfg=core.get_settings(db)
+            self.assertEqual((cfg["batch_pages"],cfg["pages"],cfg["time_range"]),(3,12,"week"))
     def test_eligible_and_duplicate(self):
         row={"url":"https://drive.google.com/file/d/x","title":"Public gallery photograph.jpg","content":"Creative Commons"}
         with core.db_open(self.path) as db:
@@ -355,7 +404,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(cfg["interval_min"],120)
             self.assertEqual(cfg["interval_max"],130)
             with self.assertRaises(ValueError): core.save_settings(db,{"interval_min":50,"interval_max":30})
-            self.assertEqual(cfg["time_range"],"")
+            self.assertEqual(cfg["time_range"],"month")
             with self.assertRaises(ValueError): core.save_settings(db,{"domains":["evil.invalid"]})
     def test_random_cooldown_persists_and_resamples(self):
         with core.db_open(self.path) as db:
@@ -416,7 +465,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(requests[0],"/status")
         params=urllib.parse.parse_qs(urllib.parse.urlsplit(requests[1]).query)
         self.assertEqual(params["q"],["site:https://drive.google.com/file/d/"])
-        self.assertNotIn("time_range",params)
+        self.assertEqual(params["time_range"],["month"])
     def test_pixeldrain_metadata_and_preview_without_media_fetch(self):
         url="https://pixeldrain.com/u/abc123"
         payload={"success":True,"id":"abc123","name":"photo.png","size":321,"mime_type":"image/png","thumbnail_href":"/file/abc123/thumbnail","can_download":True}
