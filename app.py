@@ -154,12 +154,13 @@ def snapshot():
         events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 20")]
         for event in events: event["warnings"]=json.loads(event.pop("warnings_json"))
         searches=core.search_history(db)
+        blacklist_count=db.execute("SELECT count(*) FROM non_media").fetchone()[0]
         providers=[dict(r) for r in db.execute("SELECT provider,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY provider ORDER BY n DESC")]
     with JOB_LOCK: job=dict(JOB)
     if job.get("running") and job.get("wait_until"):
         remaining=max(0,job["wait_until"]-time.time())
         job["message"]=f"Aguardando {remaining:.0f}s (intervalo sorteado: {job.get('wait_delay',0)}s)."
-    return {"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches}
+    return {"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches,"blacklist_count":blacklist_count}
 
 def session_id(handler):
     cookie=SimpleCookie()

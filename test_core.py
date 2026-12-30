@@ -47,6 +47,44 @@ class Tests(unittest.TestCase):
     def test_cross_domain(self):
         row={"url":"https://mega.nz/file/example#0123456789abcdefghijk","title":"Public gallery photograph.jpg","content":"Creative Commons"}
         self.assertIsNone(core.candidate_from_result(row,"drive.google.com"))
+    def test_persistent_non_media_blacklist(self):
+        url="https://drive.google.com/file/report.pdf"
+        row={"url":url,"title":"Public gallery video","content":"Creative Commons"}
+        with core.db_open(self.path) as db:
+            result=core.record_results(db,"drive.google.com",[row])
+            self.assertEqual((result["blocked"],result["newly_blocked"],result["eligible"]),(1,1,0))
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            with patch.object(core,"candidate_from_result") as classify:
+                result=core.record_results(db,"drive.google.com",[row])
+                classify.assert_not_called()
+            self.assertEqual((result["blocked"],result["newly_blocked"]),(1,0))
+            self.assertEqual(db.execute("SELECT count(*) FROM non_media").fetchone()[0],1)
+            with self.assertRaises(ValueError): core.add_manual(db,url,"Report","image",True)
+    def test_unknown_links_not_blacklisted(self):
+        rows=[{"url":"https://drive.google.com/file/d/x","title":"Unknown file"},{"url":"https://drive.google.com/file/d/y","title":"Public gallery photo.pdf","content":"Creative Commons"}]
+        with core.db_open(self.path) as db:
+            core.record_results(db,"drive.google.com",rows)
+            self.assertEqual(db.execute("SELECT count(*) FROM non_media").fetchone()[0],0)
+        self.assertFalse(core.non_media_type("text/html"))
+        self.assertFalse(core.non_media_type("application/octet-stream"))
+        self.assertFalse(core.non_media_type("text/plain"))
+        self.assertTrue(core.non_media_type("application/pdf"))
+    def test_head_non_media_blacklist_and_type_correction(self):
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://drive.google.com/file/d/x","Unknown","image",True)
+            core.add_manual(db,"https://drive.google.com/file/d/y","Unknown","image",True)
+            items=db.execute("SELECT id,url FROM media ORDER BY id").fetchall()
+            with patch.object(core,"validate_link",return_value=("nonmedia","application/pdf")):
+                self.assertEqual(core.validate_approved(db,items[0]["id"],5)["state"],"nonmedia")
+            self.assertTrue(core.excluded_url(db,items[0]["url"]))
+            with patch.object(core,"validate_link",return_value=("available","video/mp4")):
+                core.validate_approved(db,items[1]["id"],5)
+            self.assertEqual(db.execute("SELECT kind FROM media WHERE id=?",(items[1]["id"],)).fetchone()[0],"video")
+            db.execute("UPDATE media SET state='approved' WHERE id=?",(items[0]["id"],))
+            with patch.object(core,"validate_link") as probe:
+                self.assertEqual(core.validate_approved(db,items[0]["id"],5)["state"],"nonmedia")
+                probe.assert_not_called()
     def test_manual_authorization(self):
         with core.db_open(self.path) as db:
             with self.assertRaises(ValueError): core.add_manual(db,"https://drive.google.com/file/d/x","File","image",False)

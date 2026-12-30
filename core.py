@@ -34,6 +34,8 @@ DEFAULTS = {
     "validation_timeout": 20, "recheck_days": 7, "retry_hours": 24,
 }
 IMAGE_EXT = r"\.(?:jpg|jpeg|png|webp|gif|avif|bmp|tiff?)(?:$|[\s?#])"
+NON_MEDIA_EXT = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|odt|ods|odp|rtf|txt|csv|tsv|epub|mobi|zip|rar|7z|tar|gz|bz2|xz|exe|msi|apk|iso|dmg|deb|rpm|mp3|wav|flac|aac|m4a|opus)$",re.I)
+NON_MEDIA_TYPES={"application/pdf","application/msword","application/vnd.ms-excel","application/vnd.ms-powerpoint","application/rtf","text/rtf","text/csv","text/tab-separated-values","application/zip","application/x-zip-compressed","application/x-rar-compressed","application/vnd.rar","application/x-7z-compressed","application/x-tar","application/gzip","application/x-msdownload","application/vnd.android.package-archive","application/epub+zip"}
 VIDEO_EXT = r"\.(?:mp4|m4v|webm|mov|mkv|avi|mpeg|mpg)(?:$|[\s?#])"
 # Positive publication/rights signals. A search-index entry alone is not consent.
 PUBLIC_SIGNAL = re.compile(r"\b(?:creative commons|cc[- ]by(?:[- ]sa)?|cc0|public domain|dom[ií]nio p[uú]blico|dominio publico|openly licensed|open access|official public|published for public|public gallery|galeria p[uú]blica|galer[ií]a p[uú]blica|public photo (?:album|collection)|public video collection|free to reuse|licensed media)\b", re.I)
@@ -56,6 +58,7 @@ def initialize(path):
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS checkpoints(domain TEXT PRIMARY KEY,page INTEGER NOT NULL DEFAULT 1,empty INTEGER NOT NULL DEFAULT 0,checked REAL,done INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS seen(domain TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(domain,digest));
+        CREATE TABLE IF NOT EXISTS non_media(digest TEXT PRIMARY KEY,provider TEXT NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY,url TEXT NOT NULL UNIQUE,domain TEXT NOT NULL,provider TEXT NOT NULL,title TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,checked REAL,detail TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,ts REAL NOT NULL,kind TEXT NOT NULL,message TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS search_runs(id INTEGER PRIMARY KEY, phase TEXT NOT NULL, config TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
@@ -169,13 +172,39 @@ def candidate_from_result(row,domain):
     if not kind: return None
     return {"url":url,"title":title.strip() or "Mídia", "kind":kind,"provider":HOSTS[urllib.parse.urlsplit(url).hostname],"domain":domain,"thumbnail_url":normalize_thumbnail(row.get("thumbnail") or row.get("thumbnail_url"),url)}
 
+def non_media_extension(url):
+    # Only an explicit path suffix, not words in a title or an unknown sharing URL.
+    match=NON_MEDIA_EXT.search(urllib.parse.unquote(urllib.parse.urlsplit(url).path))
+    return "Extensão "+match.group(0).lower() if match else ""
+
+def non_media_type(content):
+    return content in NON_MEDIA_TYPES or content.startswith(("audio/","font/","application/vnd.openxmlformats-officedocument.","application/vnd.oasis.opendocument."))
+
+def excluded_url(db,url):
+    digest=hashlib.sha256(url.encode()).hexdigest()
+    return db.execute("SELECT reason FROM non_media WHERE digest=?",(digest,)).fetchone()
+
+def exclude_url(db,url,reason):
+    digest=hashlib.sha256(url.encode()).hexdigest()
+    inserted=db.execute("INSERT OR IGNORE INTO non_media VALUES(?,?,?,?)",(digest,HOSTS[urllib.parse.urlsplit(url).hostname],reason,time.time())).rowcount
+    db.execute("UPDATE media SET state='nonmedia',detail=? WHERE url=?",(reason,url))
+    return inserted
+
 def record_results(db,domain,rows):
-    new=0; eligible=0; total=0
+    new=0; eligible=0; total=0; blocked=0; newly_blocked=0
     for row in rows:
         if not isinstance(row,dict): continue
         url=normalize_url(row.get("url"))
         if not url or not search_domain_match(domain,urllib.parse.urlsplit(url).hostname): continue
         total+=1
+        if excluded_url(db,url):
+            blocked+=1
+            continue
+        reason=non_media_extension(url)
+        if reason:
+            blocked+=1
+            newly_blocked+=exclude_url(db,url,reason)
+            continue
         digest=hashlib.sha256(url.encode()).hexdigest()
         new+=db.execute("INSERT OR IGNORE INTO seen VALUES(?,?)",(domain,digest)).rowcount
         c=candidate_from_result(row,domain)
@@ -183,12 +212,13 @@ def record_results(db,domain,rows):
             eligible+=db.execute("INSERT OR IGNORE INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'search','review',?,?)",(c["url"],domain,c["provider"],c["title"],c["kind"],time.time(),c["thumbnail_url"])).rowcount
             if c["thumbnail_url"]:
                 db.execute("UPDATE media SET thumbnail_url=? WHERE url=? AND thumbnail_url=''",(c["thumbnail_url"],c["url"]))
-    return {"matched":total,"new":new,"eligible":eligible}
+    return {"matched":total,"new":new,"eligible":eligible,"blocked":blocked,"newly_blocked":newly_blocked}
 
 def add_manual(db,url,title,kind,authorized,thumbnail=""):
     if authorized is not True: raise ValueError("Confirme que você possui autorização para acessar e catalogar a mídia.")
     url=normalize_url(url)
     if not url: raise ValueError("Link HTTPS inválido, provedor não suportado ou chave MEGA ausente.")
+    if excluded_url(db,url) or non_media_extension(url): raise ValueError("Link identificado como arquivo que não é foto ou vídeo.")
     if kind not in ("image","video"): raise ValueError("Selecione foto ou vídeo.")
     host=urllib.parse.urlsplit(url).hostname
     title=str(title or "").strip()[:300] or "Mídia"
@@ -283,7 +313,8 @@ def process_search_page(db,rid):
     counts=record_results(db,row["domain"],json.loads(row["payload"]))
     db.execute("UPDATE search_pages SET processed=1,payload=NULL WHERE run_id=? AND domain=? AND page=?",(rid,row["domain"],row["page"]))
     db.execute("UPDATE search_runs SET updated=? WHERE id=?",(time.time(),rid))
-    log(db,"search",f"{row['domain']} · página {row['page']}: {counts['new']} novos links, {counts['eligible']} candidatos elegíveis.")
+    blocked=f", {counts['blocked']} ignorados pela lista negra ({counts['newly_blocked']} novos)" if counts["blocked"] else ""
+    log(db,"search",f"{row['domain']} · página {row['page']}: {counts['new']} novos links, {counts['eligible']} candidatos elegíveis{blocked}.")
     return True
 
 def search_history(db):
@@ -374,6 +405,7 @@ def validate_link(url,timeout):
         if code in (401,403,429): return "pending",f"HTTP {code}; acesso não confirmado"
         if 200<=code<300:
             if content.startswith(("image/","video/")): return "available",content
+            if non_media_type(content): return "nonmedia",content
             return "pending","Página acessível; tipo de mídia não confirmado"
         if 300<=code<400: return "pending","Redirecionamento; abra no provedor para verificar"
         return "pending",f"HTTP {code}; não confirmado"
@@ -382,7 +414,19 @@ def validate_link(url,timeout):
 def validate_approved(db,mid,timeout):
     row=db.execute("SELECT * FROM media WHERE id=? AND state IN ('approved','available','pending')",(mid,)).fetchone()
     if not row: raise ValueError("Aprove uma mídia antes de validá-la.")
-    try: state,detail=validate_link(row["url"],timeout)
-    except (OSError,http.client.HTTPException,ValueError): state,detail="pending","Falha temporária na consulta de metadados"
+    banned=excluded_url(db,row["url"])
+    reason=banned["reason"] if banned else non_media_extension(row["url"])
+    if reason:
+        state,detail="nonmedia",reason
+    else:
+        try: state,detail=validate_link(row["url"],timeout)
+        except (OSError,http.client.HTTPException,ValueError): state,detail="pending","Falha temporária na consulta de metadados"
+    if state=="nonmedia":
+        exclude_url(db,row["url"],detail)
+        detail="Lista negra: "+detail
+    elif state=="available":
+        # HEAD confirms the actual type rather than trusting the initial title.
+        kind="image" if detail.startswith("image/") else "video"
+        db.execute("UPDATE media SET kind=? WHERE id=?",(kind,mid))
     db.execute("UPDATE media SET state=?,checked=?,detail=? WHERE id=?",(state,time.time(),detail,mid))
     return {"state":state,"detail":detail}
