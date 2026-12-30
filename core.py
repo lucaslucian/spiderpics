@@ -77,6 +77,12 @@ def initialize(path):
         media_columns={r["name"] for r in db.execute("PRAGMA table_info(media)")}
         for column,definition in (("verification_result","TEXT NOT NULL DEFAULT ''"),("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER")):
             if column not in media_columns: db.execute(f"ALTER TABLE media ADD COLUMN {column} {definition}")
+        if "stats_json" not in {r["name"] for r in db.execute("PRAGMA table_info(search_runs)")}:
+            db.execute("ALTER TABLE search_runs ADD COLUMN stats_json TEXT NOT NULL DEFAULT '{}'")
+        # Requeue older unavailable entries for confirmation, rather than permanently retaining them.
+        db.execute("DELETE FROM media WHERE state IN ('unavailable','candidate_unavailable') AND detail='HTTP 410'")
+        db.execute("UPDATE media SET state=CASE WHEN state='candidate_unavailable' THEN 'awaiting' ELSE 'pending' END,verification_result='missing' WHERE state IN ('unavailable','candidate_unavailable') AND detail='HTTP 404'")
+        db.execute("UPDATE media SET state=CASE WHEN state='candidate_unavailable' THEN 'awaiting' ELSE 'pending' END WHERE state IN ('unavailable','candidate_unavailable')")
         # Move legacy unverified discoveries into the pre-review queue; preserve approved items.
         db.execute("UPDATE media SET state='awaiting' WHERE source='search' AND state='review' AND checked IS NULL")
         if "warnings_json" not in {r["name"] for r in db.execute("PRAGMA table_info(activity)")}:
@@ -231,11 +237,13 @@ def exclude_url(db,url,reason):
     return inserted
 
 def record_results(db,domain,rows):
-    new=0; eligible=0; total=0; blocked=0; newly_blocked=0
+    new=0; eligible=0; total=0; blocked=0; newly_blocked=0; invalid=0; unqualified=0; duplicates=0
     for row in rows:
-        if not isinstance(row,dict): continue
+        if not isinstance(row,dict):
+            invalid+=1; continue
         url=normalize_url(row.get("url"))
-        if not url or not search_domain_match(domain,urllib.parse.urlsplit(url).hostname): continue
+        if not url or not search_domain_match(domain,urllib.parse.urlsplit(url).hostname):
+            invalid+=1; continue
         total+=1
         if excluded_url(db,url):
             blocked+=1
@@ -249,10 +257,13 @@ def record_results(db,domain,rows):
         new+=db.execute("INSERT OR IGNORE INTO seen VALUES(?,?)",(domain,digest)).rowcount
         c=candidate_from_result(row,domain)
         if c:
-            eligible+=db.execute("INSERT OR IGNORE INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'search','awaiting',?,?)",(c["url"],domain,c["provider"],c["title"],c["kind"],time.time(),c["thumbnail_url"])).rowcount
+            inserted=db.execute("INSERT OR IGNORE INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'search','awaiting',?,?)",(c["url"],domain,c["provider"],c["title"],c["kind"],time.time(),c["thumbnail_url"])).rowcount
+            eligible+=inserted
+            duplicates+=1-inserted
             if c["thumbnail_url"]:
                 db.execute("UPDATE media SET thumbnail_url=? WHERE url=? AND thumbnail_url=''",(c["thumbnail_url"],c["url"]))
-    return {"matched":total,"new":new,"eligible":eligible,"blocked":blocked,"newly_blocked":newly_blocked}
+        else: unqualified+=1
+    return {"matched":total,"new":new,"eligible":eligible,"blocked":blocked,"newly_blocked":newly_blocked,"invalid":invalid,"unqualified":unqualified,"duplicates":duplicates}
 
 def add_manual(db,url,title,kind,authorized,thumbnail=""):
     if authorized is not True: raise ValueError("Confirme que você possui autorização para acessar e catalogar a mídia.")
@@ -346,25 +357,31 @@ def save_search_page(db,rid,target,data,cfg):
 
 def process_search_page(db,rid):
     """Commit catalog changes and completion marker together; replay after rollback is safe."""
-    if db.execute("SELECT phase FROM search_runs WHERE id=?",(rid,)).fetchone()["phase"]!="processing":
-        raise ValueError("Coleta ainda não concluída.")
+    run=db.execute("SELECT phase,stats_json FROM search_runs WHERE id=?",(rid,)).fetchone()
+    if not run or run["phase"] not in ("collecting","processing"):
+        raise ValueError("Rodada não está ativa.")
     row=db.execute("SELECT p.* FROM search_pages p JOIN search_targets t ON t.run_id=p.run_id AND t.domain=p.domain WHERE p.run_id=? AND p.processed=0 ORDER BY t.seq,p.page LIMIT 1",(rid,)).fetchone()
     if not row: return False
-    counts=record_results(db,row["domain"],json.loads(row["payload"]))
+    payload=json.loads(row["payload"])
+    counts=record_results(db,row["domain"],payload)
+    counts["invalid"]+=max(0,row["result_count"]-len(payload))
     db.execute("UPDATE search_pages SET processed=1,payload=NULL WHERE run_id=? AND domain=? AND page=?",(rid,row["domain"],row["page"]))
-    db.execute("UPDATE search_runs SET updated=? WHERE id=?",(time.time(),rid))
-    blocked=f", {counts['blocked']} ignorados pela lista negra ({counts['newly_blocked']} novos)" if counts["blocked"] else ""
-    log(db,"search",f"{row['domain']} · página {row['page']}: {counts['new']} novos links, {counts['eligible']} candidatos elegíveis{blocked}.")
+    stats=json.loads(run["stats_json"])
+    for key,value in counts.items(): stats[key]=stats.get(key,0)+value
+    db.execute("UPDATE search_runs SET updated=?,stats_json=? WHERE id=?",(time.time(),json.dumps(stats),rid))
+    log(db,"search",f"{row['domain']} · página {row['page']}: {counts['eligible']} na fila; {counts['blocked']} excluídos (genéricos/lista negra); {counts['invalid']} inválidos ou fora do domínio; {counts['unqualified']} sem indicação de publicação elegível; {counts['duplicates']} já catalogados.")
     return True
 
 def search_history(db):
-    return [dict(r) for r in db.execute("""SELECT r.id,r.phase,r.created,r.updated,
+    rows=[dict(r) for r in db.execute("""SELECT r.id,r.phase,r.created,r.updated,r.stats_json,
         (SELECT count(*) FROM search_pages p WHERE p.run_id=r.id) AS pages,
         (SELECT coalesce(sum(result_count),0) FROM search_pages p WHERE p.run_id=r.id) AS results,
         (SELECT count(*) FROM search_pages p WHERE p.run_id=r.id AND p.processed=1) AS processed,
         (SELECT count(*) FROM search_targets t WHERE t.run_id=r.id AND t.done=1) AS domains_done,
         (SELECT count(*) FROM search_targets t WHERE t.run_id=r.id) AS domains_total
         FROM search_runs r ORDER BY r.id DESC LIMIT 10""")]
+    for row in rows: row["stats"]=json.loads(row.pop("stats_json"))
+    return rows
 
 def finish_search(db,rid):
     db.execute("UPDATE search_runs SET phase='complete',updated=? WHERE id=?",(time.time(),rid))
@@ -427,7 +444,7 @@ def engine_warnings(value):
 def log(db,kind,msg,warnings=None):
     db.execute("INSERT INTO activity(ts,kind,message,warnings_json) VALUES(?,?,?,?)",
                (time.time(),kind,str(msg)[:350],json.dumps(warnings or [],ensure_ascii=False)))
-    db.execute("DELETE FROM activity WHERE id NOT IN (SELECT id FROM activity ORDER BY id DESC LIMIT 500)")
+    db.execute("DELETE FROM activity WHERE (kind='validation')=? AND id NOT IN (SELECT id FROM activity WHERE (kind='validation')=? ORDER BY id DESC LIMIT 500)",(kind=="validation",kind=="validation"))
 
 # Metadata APIs only. Never request a download endpoint, follow redirects, or open child items.
 METADATA_HOSTS={"pixeldrain.com","api.pcloud.com","eapi.pcloud.com","cloud-api.yandex.net"}
@@ -576,7 +593,7 @@ def google_viewer_metadata(url,timeout):
     return {"state":"pending","kind":kind,"detail":detail,"metadata_source":"Google Drive (HTML)","metadata_name":name,"metadata_mime":"","metadata_size":None,"thumbnail":"","head_checked":True}
 
 def provider_metadata(url,timeout):
-    """Retrieve only metadata for one approved link. None means use HEAD fallback."""
+    """Retrieve only metadata for one eligible link. None means use HEAD fallback."""
     if normalize_url(url) is None: raise ValueError("Link inválido")
     u=urllib.parse.urlsplit(url)
     provider=HOSTS[u.hostname]
@@ -618,8 +635,8 @@ def provider_metadata(url,timeout):
             if status!=200: return metadata_error(provider,status,(data or {}).get("retry_after",0))
             if not data or data.get("type") not in ("file","dir"): return None
             return metadata_value(provider,data.get("name"),data.get("mime_type"),data.get("size"),folder=data.get("type")=="dir")
-    except (OSError,http.client.HTTPException,ValueError):
-        return {"state":"pending","kind":None,"detail":provider+": falha temporária na API de metadados.","metadata_source":provider}
+    except (OSError,http.client.HTTPException,ValueError) as exc:
+        return {"state":"pending","kind":None,"detail":provider+f": falha temporária na API de metadados ({type(exc).__name__}).","metadata_source":provider}
     return None
 
 def validate_link(url,timeout):
@@ -674,7 +691,19 @@ def validate_approved(db,mid,timeout):
                     pass
         else:
             try: state,detail=validate_link(row["url"],timeout)
-            except (OSError,http.client.HTTPException,ValueError): state,detail="pending","Falha temporária na consulta de metadados"
+            except (OSError,http.client.HTTPException,ValueError) as exc: state,detail="pending",f"Falha temporária na consulta de metadados ({type(exc).__name__})"
+    # Only definitive responses from the share URL itself count as missing.
+    # A single 404 may be transient; require another check after the normal retry interval.
+    if state=="unavailable" and detail in ("HTTP 404","HTTP 410"):
+        confirmed=(row["verification_result"]=="missing" and row["checked"] is not None and time.time()-row["checked"]>=get_settings(db)["retry_hours"]*3600)
+        if detail=="HTTP 410" or confirmed:
+            db.execute("DELETE FROM media WHERE id=?",(mid,))
+            return {"state":"removed","detail":detail+"; indisponibilidade confirmada, link removido. Pode ser redescoberto.","blocked":None}
+        db.execute("UPDATE media SET state=?,checked=?,detail=?,verification_result='missing' WHERE id=?",
+                   ("awaiting" if precheck else "pending",time.time(),"HTTP 404; aguardando nova verificação para confirmar.",mid))
+        return {"state":"awaiting" if precheck else "pending","detail":"HTTP 404; aguardando nova verificação para confirmar.","blocked":None}
+    if state=="unavailable":
+        state,detail="pending","Indisponibilidade não conclusiva; "+detail
     if metadata:
         kind=metadata.get("kind")
         if kind and kind!="nonmedia":
@@ -699,10 +728,11 @@ def validate_approved(db,mid,timeout):
     verification_result=state
     blocked=metadata.get("blocked") if metadata else None
     if precheck and state!="nonmedia":
-        kind=db.execute("SELECT kind FROM media WHERE id=?",(mid,)).fetchone()["kind"]
+        current=db.execute("SELECT kind FROM media WHERE id=?",(mid,)).fetchone()
+        if current is None: return {"state":"removed","detail":"Item removido durante a verificação.","blocked":None}
+        kind=current["kind"]
         temporary=bool(blocked or re.search(r"HTTP (401|403|429|451|5[0-9][0-9])\b|falha temporária|metadados não disponíveis|metadados indisponíveis",detail,re.I))
         if temporary: state="awaiting"
-        elif verification_result=="unavailable": state="candidate_unavailable"
         elif kind=="folder": state="candidate_folder"
         else:
             state="review"
@@ -734,6 +764,17 @@ def next_validation_item(db,cfg,now=None):
         ORDER BY CASE WHEN state='awaiting' THEN 0 ELSE 1 END,checked IS NOT NULL,checked,id LIMIT 1""",
         (now,cfg["recheck_days"]*86400,cfg["retry_hours"]*3600,now)).fetchone()
 
+def validation_queue(db,cfg,now=None):
+    now=time.time() if now is None else now
+    row=db.execute("""SELECT count(*) AS total,
+        coalesce(sum(CASE WHEN b.provider IS NOT NULL THEN 1 ELSE 0 END),0) AS suspended,
+        coalesce(sum(CASE WHEN b.provider IS NULL AND (m.checked IS NULL OR m.checked<=?) THEN 1 ELSE 0 END),0) AS ready
+        FROM media m LEFT JOIN validation_blocks b ON b.provider=m.provider AND b.until>?
+        WHERE m.state='awaiting'""",(now-cfg["retry_hours"]*3600,now)).fetchone()
+    counts=dict(row)
+    counts["retry"]=counts["total"]-counts["suspended"]-counts["ready"]
+    return counts
+
 def validation_block(db,provider,now=None):
     return db.execute("SELECT * FROM validation_blocks WHERE provider=? AND until>?",(provider,time.time() if now is None else now)).fetchone()
 
@@ -752,5 +793,5 @@ def record_validation_block(db,provider,result,cfg):
     reason="Limite de requisições" if blocked=="rate" else "Acesso bloqueado"
     db.execute("INSERT INTO validation_blocks VALUES(?,?,?) ON CONFLICT(provider) DO UPDATE SET until=max(until,excluded.until),reason=excluded.reason",(provider,until,reason))
     row=validation_block(db,provider)
-    log(db,"warning",f"{provider}: {reason}; verificação suspensa.",warnings=[{"engine":provider,"reason":reason,"until":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(row["until"]))}])
+    log(db,"validation",f"{provider}: {reason}; verificação suspensa.",warnings=[{"engine":provider,"reason":reason,"until":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(row["until"]))}])
     return row["until"]

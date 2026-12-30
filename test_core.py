@@ -69,6 +69,58 @@ class Tests(unittest.TestCase):
             self.assertEqual(core.review(db,ids[1],True,True),0)
             self.assertEqual(core.review(db,ids[0],True,True),1)
             self.assertEqual(db.execute("SELECT state FROM media WHERE id=?",(ids[0],)).fetchone()[0],"available")
+    def test_missing_links_removed_without_blacklisting_and_rediscovered(self):
+        url="https://drive.google.com/file/d/missing"
+        row={"url":url,"title":"Public gallery photo.jpg","content":"Creative Commons"}
+        with core.db_open(self.path) as db:
+            core.record_results(db,"drive.google.com",[row])
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            with patch.object(core,"provider_metadata",return_value=None),patch.object(core,"validate_link",return_value=("unavailable","HTTP 404")):
+                self.assertEqual(core.validate_approved(db,mid,5)["state"],"awaiting")
+                self.assertEqual(core.validate_approved(db,mid,5)["state"],"awaiting")
+                db.execute("UPDATE media SET checked=?",(time.time()-86401,))
+                self.assertEqual(core.validate_approved(db,mid,5)["state"],"removed")
+            self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],0)
+            self.assertFalse(core.excluded_url(db,url))
+            self.assertEqual(core.record_results(db,"drive.google.com",[row])["eligible"],1)
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            with patch.object(core,"provider_metadata",return_value=None),patch.object(core,"validate_link",return_value=("unavailable","HTTP 410")):
+                self.assertEqual(core.validate_approved(db,mid,5)["state"],"removed")
+            self.assertFalse(core.excluded_url(db,url))
+    def test_temporary_errors_do_not_delete_or_confirm_missing(self):
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://drive.google.com/file/d/missing","Photo","image",True)
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            with patch.object(core,"provider_metadata",return_value=None):
+                for state,detail in (("unavailable","HTTP 404"),("pending","HTTP 403; acesso não confirmado"),("pending","HTTP 429"),("pending","Falha temporária"),("unavailable","HTTP 404")):
+                    with patch.object(core,"validate_link",return_value=(state,detail)):
+                        self.assertEqual(core.validate_approved(db,mid,5)["state"],"pending")
+                self.assertEqual(db.execute("SELECT verification_result FROM media").fetchone()[0],"missing")
+            with patch.object(core,"provider_metadata",return_value=core.metadata_error("API",404)):
+                self.assertEqual(core.validate_approved(db,mid,5)["state"],"pending")
+            self.assertEqual(db.execute("SELECT verification_result FROM media").fetchone()[0],"pending")
+    def test_page_diagnostics_and_validation_log(self):
+        with core.db_open(self.path) as db:
+            core.save_settings(db,{"domains":["drive.google.com"],"pages":1})
+            run=core.begin_search(db)
+            target=db.execute("SELECT * FROM search_targets").fetchone()
+            eligible={"url":"https://drive.google.com/file/d/yes","title":"Public gallery photo.jpg"}
+            rows=[eligible,eligible,{"url":"https://drive.google.com/file/d/no","title":"A photo"},{"url":"https://drive.google.com/drive/my-drive"},{"url":"https://else.invalid/file"}]
+            core.save_search_page(db,run["id"],target,{"results":rows},json.loads(run["config"]))
+        with core.db_open(self.path) as db:
+            self.assertTrue(core.process_search_page(db,run["id"]))
+            stats=core.search_history(db)[0]["stats"]
+            self.assertEqual([stats[k] for k in ("eligible","duplicates","unqualified","blocked","invalid")],[1,1,1,1,1])
+            queue=core.validation_queue(db,core.get_settings(db))
+            self.assertEqual(queue,{"total":1,"suspended":0,"ready":1,"retry":0})
+            core.log(db,"validation","Teste do worker")
+            core.record_validation_block(db,"Google Drive",{"detail":"HTTP 403"},core.get_settings(db))
+            queue=core.validation_queue(db,core.get_settings(db))
+            self.assertEqual(queue,{"total":1,"suspended":1,"ready":0,"retry":0})
+        with patch.object(app,"DB",self.path):
+            result=app.snapshot()
+            self.assertEqual(len(result["validation_events"]),2)
+            self.assertEqual(result["validation_queue"]["suspended"],1)
     def test_eligible_and_duplicate(self):
         row={"url":"https://drive.google.com/file/d/x","title":"Public gallery photograph.jpg","content":"Creative Commons"}
         with core.db_open(self.path) as db:
@@ -396,14 +448,15 @@ class Tests(unittest.TestCase):
             self.assertTrue(any("1 resultados" in m for m in messages))
             self.assertEqual(messages[-1],"Rodada manual concluída.")
         self.assertFalse(app.JOB["running"])
-    def test_collect_all_before_treatment_and_resume_after_restart(self):
+    def test_treatment_per_page_and_resume_after_restart(self):
         with core.db_open(self.path) as db:
             core.save_settings(db,{"domains":["drive.google.com","gofile.io"],"pages":2})
         calls=[]
         def response(cfg,domain,page):
             calls.append((domain,page))
             with core.db_open(self.path) as db:
-                self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],0)
+                self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],len(calls)-1)
+                self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=1").fetchone()[0],len(calls)-1)
             if len(calls)==1: app.STOP.set()
             return {"results":[{"url":f"https://{domain}/file/d/{page}","title":"Public gallery photo.jpg","content":"Creative Commons"}],"unresponsive_engines":[]}
         app.STOP.clear()
@@ -439,16 +492,21 @@ class Tests(unittest.TestCase):
             with patch.object(core,"guard_search",return_value={"results":[row],"unresponsive_engines":[]}) as search:
                 with patch.object(core,"record_results",side_effect=interrupted):
                     app.run_discovery()
-                self.assertEqual(search.call_count,2)
+                self.assertEqual(search.call_count,1)
             with core.db_open(self.path) as db:
-                self.assertEqual(db.execute("SELECT phase FROM search_runs").fetchone()[0],"processing")
+                self.assertEqual(db.execute("SELECT phase FROM search_runs").fetchone()[0],"collecting")
                 self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],0)
                 self.assertEqual(db.execute("SELECT count(*) FROM seen").fetchone()[0],0)
-                self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=0 AND payload IS NOT NULL").fetchone()[0],2)
+                self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=0 AND payload IS NOT NULL").fetchone()[0],1)
             app.recover_search()
-            with patch.object(core,"guard_search") as search:
+            def next_page(cfg,domain,page):
+                self.assertEqual(page,2)
+                with core.db_open(self.path) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],1)
+                return {"results":[row],"unresponsive_engines":[]}
+            with patch.object(core,"guard_search",side_effect=next_page) as search:
                 app.run_discovery()
-                search.assert_not_called()
+                search.assert_called_once()
         with core.db_open(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],1)
             self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=1").fetchone()[0],2)

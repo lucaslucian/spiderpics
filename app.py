@@ -82,11 +82,17 @@ def run_discovery():
             rid,phase=run["id"],run["phase"]
             cfg=json.loads(run["config"])
         while phase=="collecting" and not STOP.is_set():
+            # Recover and treat committed pages before fetching another page.
+            while not STOP.is_set():
+                with core.db_open(DB) as db:
+                    if not core.process_search_page(db,rid): break
+                set_job(message="Página salva tratada; candidatos liberados.")
+            if STOP.is_set(): break
             with core.db_open(DB) as db:
                 target=db.execute("SELECT * FROM search_targets WHERE run_id=? AND done=0 ORDER BY seq LIMIT 1",(rid,)).fetchone()
                 if target is None:
                     db.execute("UPDATE search_runs SET phase='processing',updated=? WHERE id=?",(time.time(),rid))
-                    core.log(db,"search",f"Rodada {rid}: coleta completa. Iniciando tratamento local.")
+                    core.log(db,"search",f"Rodada {rid}: coleta completa. Finalizando tratamento local.")
                     phase="processing"
                     break
                 deadline,previous_delay=core.search_cooldown(db)
@@ -108,7 +114,7 @@ def run_discovery():
                     core.log(db,"warning",f"{domain} · página {page}: Guard indisponível; posição preservada.")
                 set_job(message="Guard indisponível. Continue manualmente.")
                 return
-            # No classification or catalog writes occur until the complete collection is durable.
+            # Commit each response before local treatment on the next iteration.
             with core.db_open(DB) as db:
                 core.finish_search_attempt(db,delay)
                 if not data["results"] and data.get("unresponsive_engines"):
@@ -170,49 +176,59 @@ def validate_one(mid,allow_candidate=False):
         delay=core.begin_validation_attempt(db,cfg)
         provider=row["provider"]
         stage="candidato antes da revisão" if row["state"]=="awaiting" else "link aprovado"
-        core.log(db,"catalog",f"{provider}: verificando {stage}. Próximo intervalo: {delay}s.")
+        core.log(db,"validation",f"{provider} · item #{mid}: consultando {stage}. Próximo intervalo: {delay}s.")
     with core.db_open(DB) as db:
         result=core.validate_approved(db,mid,cfg["validation_timeout"])
         core.validation_timing(db,delay,time.time()+delay)
         core.record_validation_block(db,provider,result,cfg)
-        core.log(db,"catalog",f"{provider}: "+result["detail"])
+        labels={"review":"Enviado para Revisar","removed":"Removido","awaiting":"Aguardando nova tentativa","pending":"Pendente","available":"Disponível","nonmedia":"Lista negra","candidate_folder":"Pasta ignorada"}
+        core.log(db,"validation",f"{provider} · item #{mid} · {labels.get(result['state'],result['state'])}: {result['detail']}")
     return result
 
 def run_validation():
     try:
-        log_activity("catalog","Worker de verificação iniciado manualmente.")
+        log_activity("validation","Worker de verificação iniciado manualmente.")
+        last_wait=None
         while not VALIDATION_STOP.is_set():
             with core.db_open(DB) as db:
                 cfg=core.get_settings(db)
                 item=core.next_validation_item(db,cfg)
                 deadline,delay=core.validation_deadline(db)
+                queue=core.validation_queue(db,cfg) if not item else None
             if not item:
                 with JOB_LOCK: searching=JOB["running"]
+                reason=f"{queue['total']} na fila · {queue['suspended']} suspensos · {queue['retry']} aguardando nova tentativa."
                 if searching:
-                    set_validation_job(provider=None,wait_until=0,message="Aguardando candidatos disponíveis.")
+                    message="Aguardando candidatos das próximas páginas. "+reason
+                    set_validation_job(provider=None,wait_until=0,message=message)
+                    if message!=last_wait: log_activity("validation",message)
+                    last_wait=message
                     if VALIDATION_STOP.wait(5): break
                     continue
-                set_validation_job(provider=None,message="Rodada concluída: nenhum item elegível no momento.")
-                log_activity("catalog","Worker de verificação concluído; suspensões preservadas.")
+                message="Rodada concluída: nenhum item liberado. "+reason
+                set_validation_job(provider=None,message=message)
+                log_activity("validation",message)
                 return
+            last_wait=None
             wait=max(0,deadline-time.time())
             if wait:
                 set_validation_job(provider=item["provider"],wait_until=deadline,wait_delay=delay,message="Aguardando intervalo.")
+                log_activity("validation",f"{item['provider']} · item #{item['id']}: aguardando {wait:.0f}s (intervalo sorteado: {delay}s).")
                 if VALIDATION_STOP.wait(wait): break
             if VALIDATION_STOP.is_set(): break
             with VALIDATION_LOCK:
                 if VALIDATION_STOP.is_set(): break
                 set_validation_job(provider=item["provider"],wait_until=0,message="Consultando metadados.")
                 try: validate_one(item["id"],allow_candidate=True)
-                except ValueError:
-                    # A manual catalogue change may invalidate the chosen item.
+                except ValueError as exc:
+                    log_activity("validation",f"Item #{item['id']} adiado: {exc}")
                     continue
                 with VALIDATION_JOB_LOCK: VALIDATION_JOB["checked"]+=1
         set_validation_job(provider=None,message="Verificação pausada.")
-        log_activity("catalog","Worker de verificação pausado.")
-    except Exception:
+        log_activity("validation","Worker de verificação pausado.")
+    except Exception as exc:
         set_validation_job(provider=None,message="Falha na verificação. Consulte os registros.")
-        log_activity("warning","Worker de verificação interrompido; posição e esperas preservadas.")
+        log_activity("validation",f"Worker de verificação interrompido ({type(exc).__name__}); posição e esperas preservadas.")
     finally:
         set_validation_job(running=False,wait_until=0)
 
@@ -230,7 +246,9 @@ def snapshot():
         media_types={r["kind"]:r["n"] for r in db.execute("SELECT kind,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY kind")}
         checkpoints=[dict(r) for r in db.execute("SELECT * FROM checkpoints ORDER BY domain")]
         events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 20")]
-        for event in events: event["warnings"]=json.loads(event.pop("warnings_json"))
+        validation_events=[dict(r) for r in db.execute("SELECT * FROM activity WHERE kind='validation' ORDER BY id DESC LIMIT 20")]
+        for event in events+validation_events: event["warnings"]=json.loads(event.pop("warnings_json"))
+        queue=core.validation_queue(db,core.get_settings(db))
         searches=core.search_history(db)
         blacklist_count=db.execute("SELECT count(*) FROM non_media").fetchone()[0]
         blocks=[dict(r) for r in db.execute("SELECT provider,until,reason FROM validation_blocks WHERE until>? ORDER BY until",(time.time(),))]
@@ -243,7 +261,7 @@ def snapshot():
     if validation.get("running") and validation.get("wait_until"):
         remaining=max(0,validation["wait_until"]-time.time())
         validation["message"]=f"Aguardando {remaining:.0f}s (intervalo sorteado: {validation.get('wait_delay',0)}s)."
-    return {"validation":validation,"validation_blocks":blocks,"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches,"blacklist_count":blacklist_count}
+    return {"validation":validation,"validation_events":validation_events,"validation_queue":queue,"validation_blocks":blocks,"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches,"blacklist_count":blacklist_count}
 
 def session_id(handler):
     cookie=SimpleCookie()
@@ -361,14 +379,14 @@ class Handler(BaseHTTPRequestHandler):
                 with VALIDATION_JOB_LOCK: validation_running=VALIDATION_JOB["running"]
                 if not validation_running:
                     try: start_validation()
-                    except ValueError: log_activity("catalog","Verificação individual em andamento; inicie o worker após a conclusão.")
+                    except ValueError: log_activity("validation","Verificação individual em andamento; inicie o worker após a conclusão.")
             elif path=="/api/pause":
                 STOP.set()
                 log_activity("search","Pausa solicitada.")
             elif path=="/api/validation/start": start_validation()
             elif path=="/api/validation/pause":
                 VALIDATION_STOP.set()
-                log_activity("catalog","Pausa da verificação solicitada.")
+                log_activity("validation","Pausa da verificação solicitada.")
             elif path=="/api/settings":
                 with JOB_LOCK:
                     if JOB["running"]: raise ValueError("Pause a busca antes de alterar as configurações.")
