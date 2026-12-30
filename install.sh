@@ -112,6 +112,7 @@ PY
         IFS=, read -ra addresses <<< "$bind"
         for address in "${addresses[@]}"; do echo "http://$address:$port"; done
         echo "Operação manual. Nenhuma busca foi iniciada."
+        if [ -f /opt/spiderpics-app/viewer/.env ]; then bash install-viewer.sh; fi
         exit 0
     fi
     sleep 1

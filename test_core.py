@@ -266,6 +266,32 @@ class Tests(unittest.TestCase):
             upstream.read.assert_not_called()
             self.assertEqual(error.call_args.args[0],502)
         self.assertFalse(app.STREAM_PROVIDERS)
+    def test_viewer_requires_authorization_and_uses_database_url(self):
+        from unittest.mock import Mock
+        with core.db_open(self.path) as db:
+            row={"url":"https://drive.google.com/file/d/example","title":"Photo"}
+            core.record_results(db,"drive.google.com",[row])
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+        handler=object.__new__(app.Handler)
+        with patch.object(app,"DB",self.path),patch.object(handler,"response") as response,patch.object(app,"viewer_rpc",return_value=(200,{"handle":"a"*32},"application/json")) as rpc:
+            handler.serve_viewer("start",{"id":mid,"url":"https://else.invalid"},"session")
+            self.assertEqual(response.call_args.args[0],403)
+            rpc.assert_not_called()
+            with core.db_open(self.path) as db:
+                db.execute("UPDATE media SET state='review'")
+                core.authorize_review_access(db,mid,True)
+            handler.serve_viewer("start",{"id":mid,"url":"https://else.invalid"},"session")
+            request=rpc.call_args.args[1]
+            self.assertEqual(request["url"],row["url"])
+            self.assertEqual(request["hosts"],["drive.google.com"])
+            self.assertNotEqual(request["owner"],"session")
+            self.assertEqual(response.call_args.args[0],200)
+            with core.db_open(self.path) as db:
+                core.record_validation_block(db,"Google Drive",{"detail":"HTTP 429"},core.get_settings(db))
+            rpc.reset_mock()
+            handler.serve_viewer("start",{"id":mid},"session")
+            rpc.assert_not_called()
+            self.assertEqual(response.call_args.args[0],429)
     def test_eligible_and_duplicate(self):
         row={"url":"https://drive.google.com/file/d/x","title":"Public gallery photograph.jpg","content":"Creative Commons"}
         with core.db_open(self.path) as db:

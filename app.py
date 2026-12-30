@@ -23,6 +23,7 @@ ROOT=Path(__file__).resolve().parent
 STATE=Path(os.getenv("SPIDERPICS_STATE","/var/lib/spiderpics"))
 DB=STATE/"catalog.sqlite3"
 AUTH=STATE/"auth.json"
+VIEWER_SOCKET=Path("/var/lib/spiderpics-viewer/viewer.sock")
 def parse_bind_addresses(value):
     """Accept only explicit private, loopback or shared-address IPv4 listeners."""
     allowed=tuple(ipaddress.IPv4Network(n) for n in ("127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10"))
@@ -349,6 +350,30 @@ def stream_headers(response,mode,range_value):
     if response.getheader("Accept-Ranges")=="bytes" or response.status==206: headers["Accept-Ranges"]="bytes"
     return headers,int(length)
 
+class ViewerConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(VIEWER_SOCKET))
+
+def viewer_rpc(operation,body):
+    conn=ViewerConnection("localhost",timeout=65 if operation=="start" else 15)
+    try:
+        conn.request("POST","/"+operation,json.dumps(body),{"Content-Type":"application/json"})
+        r=conn.getresponse()
+        content=r.read(2_000_001)
+        if len(content)>2_000_000: raise ValueError("Resposta do visualizador excedeu o limite.")
+        ctype=(r.getheader("Content-Type") or "").split(";",1)[0]
+        if r.status==200 and operation=="frame" and ctype=="image/jpeg":
+            return r.status,content,ctype
+        if ctype!="application/json": raise ValueError("Resposta inválida do visualizador.")
+        data=json.loads(content)
+        if not isinstance(data,dict): raise ValueError("Resposta inválida do visualizador.")
+        return r.status,data,"application/json; charset=utf-8"
+    except (OSError,http.client.HTTPException,ValueError):
+        return 503,{"error":"Visualizador isolado indisponível. Execute bash install-viewer.sh no servidor."},"application/json; charset=utf-8"
+    finally: conn.close()
+
 class Handler(BaseHTTPRequestHandler):
     server_version="SpiderPics"
     def log_message(self,*a): pass
@@ -362,7 +387,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("X-Frame-Options","DENY")
         image_sources=" ".join("https://"+host for host in sorted(core.PREVIEW_HOSTS))
-        self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' "+image_sources+"; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' blob: "+image_sources+"; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
         if cookie: self.send_header("Set-Cookie",cookie)
         self.end_headers()
         try: self.wfile.write(body)
@@ -439,6 +464,40 @@ class Handler(BaseHTTPRequestHandler):
             if conn: conn.close()
             with STREAM_LOCK: STREAM_PROVIDERS.discard(provider)
 
+    def serve_viewer(self,operation,body,sid):
+        mid=int(body.get("id",""))
+        payload={"owner":hashlib.sha256(sid.encode()).hexdigest(),"item":mid}
+        if operation!="start":
+            handle=body.get("handle","")
+            if not isinstance(handle,str) or not re.fullmatch(r"[A-Za-z0-9_-]{20,64}",handle):
+                raise ValueError("Sessão inválida.")
+            payload["handle"]=handle
+        if operation=="action":
+            payload.update({k:body[k] for k in ("action","x","y","delta","key") if k in body})
+        provider=None
+        if operation!="close":
+            with core.db_open(DB) as db:
+                row=db.execute("SELECT * FROM media WHERE id=?",(mid,)).fetchone()
+                if not row or not core.media_access_allowed(row):
+                    self.response(403,{"error":"Item não autorizado para inspeção."}); return
+                provider=row["provider"]
+                cfg=core.get_settings(db)
+                blocked=core.validation_block(db,provider)
+                if operation=="start":
+                    url=core.normalize_url(row["url"])
+                    if not url: raise ValueError("Link inválido.")
+                    payload.update(url=url,hosts=[h for h,p in core.HOSTS.items() if p==provider])
+            if blocked:
+                if operation!="start": viewer_rpc("close",payload)
+                self.response(429,{"error":"Provedor suspenso. Aguarde o prazo de suspensão."}); return
+        status,data,ctype=viewer_rpc(operation,payload)
+        if provider and isinstance(data,dict) and data.get("blocked_code") in (401,403,429,451,503):
+            code=data["blocked_code"]
+            retry=core.retry_after_seconds(data.get("retry_after",""))
+            with core.db_open(DB) as db:
+                core.record_validation_block(db,provider,{"detail":f"HTTP {code}"+(f"; Retry-After: {retry}s" if retry else "")},cfg)
+        if operation=="start" and status==200: log_activity("catalog",f"{provider} · item #{mid}: inspeção manual no navegador isolado.")
+        self.response(status,data,ctype)
     def do_GET(self):
         if not self.verify_request(): return
         route=urllib.parse.urlsplit(self.path)
@@ -447,9 +506,12 @@ class Handler(BaseHTTPRequestHandler):
             name,ctype=files[route.path]
             self.response(200,(ROOT/"static"/name).read_bytes(),ctype); return
         if route.path=="/healthz": self.response(200,{"ok":True,"manual_only":True}); return
-        if not session_id(self): self.response(401,{"error":"Entre para acessar."}); return
+        sid=session_id(self)
+        if not sid: self.response(401,{"error":"Entre para acessar."}); return
         try:
-            if route.path=="/api/stream": self.serve_media_stream(route)
+            if route.path=="/api/viewer/frame":
+                self.serve_viewer("frame",dict(urllib.parse.parse_qsl(route.query,max_num_fields=3)),sid)
+            elif route.path=="/api/stream": self.serve_media_stream(route)
             elif route.path=="/api/status": self.response(200,snapshot())
             elif route.path=="/api/settings":
                 with core.db_open(DB) as db: cfg=core.get_settings(db)
@@ -471,6 +533,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Review records expose only metadata, not raw links, until authorization.
                 for item in items:
                     item["preview_url"]=core.preview_url(item)
+                    item["server_page"]=core.media_access_allowed(item) and VIEWER_SOCKET.is_socket()
                     item["server_source"]=bool(core.stream_target(item,"source"))
                     item["server_preview"]=bool(core.stream_target(item,"preview"))
                     item.pop("thumbnail_url",None)
@@ -495,6 +558,8 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/logout":
                 with SESSION_LOCK: SESSIONS.pop(sid,None)
                 self.response(200,{"ok":True},cookie="spiderpics_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"); return
+            if path in ("/api/viewer/start","/api/viewer/action","/api/viewer/close"):
+                self.serve_viewer(path.rsplit("/",1)[-1],body,sid); return
             if path=="/api/start":
                 start_discovery()
                 with VALIDATION_JOB_LOCK: validation_running=VALIDATION_JOB["running"]

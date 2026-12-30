@@ -42,7 +42,26 @@ Pixeldrain, pCloud e Yandex Disk usam APIs de metadados sem conta, chave de API 
 O catálogo exibe nome, MIME, tamanho e origem dos metadados quando disponíveis. URLs de miniaturas são exibidas apenas quando compatíveis; a abertura manual por servidor é opcional, sem cache. Os adaptadores não iniciam consultas sozinhos: use Verificar em um link aprovado ou inicie manualmente o worker de verificação para classificar candidatos antes da aprovação. Respostas de acesso negado ou limite de requisições mantêm o item pendente. HTTP 410 no link de compartilhamento ou dois HTTP 404 consecutivos, separados pelo prazo de nova tentativa, removem o registro sem incluí-lo na lista negra; ele pode ser redescoberto. Falhas ambíguas de APIs, bloqueios e timeouts não são motivo de remoção. As requisições ainda expõem o IP de saída do servidor ao provedor.
 
 ## Inspeção e abertura pelo servidor
-Na revisão autorizada e no catálogo, o endereço original pode ser copiado ou aberto diretamente. Quando houver mídia direta ou miniatura fornecida pelo provedor, há também a opção de abertura pelo servidor. É um streaming manual, sem cache ou armazenamento em disco, limitado a 128 MiB por resposta, duas conexões simultâneas no total e uma por provedor. A transmissão usa HTTPS, destino de provedor permitido, resolução IPv4 pública, sem redirecionamentos, sem encaminhar cookies, sem reexecutar HTML ou JavaScript, e respeita suspensões do provedor. Apenas MIME de foto/vídeo suportado é aceito. Não é proxy de páginas completas; links de visualização que dependam de HTML, autenticação, criptografia no navegador ou outras origens precisam ser abertos diretamente. O tráfego manual pelo servidor consome sua banda de internet.
+Na revisão autorizada e no catálogo, o endereço original pode ser copiado ou aberto diretamente. Quando houver mídia direta ou miniatura fornecida pelo provedor, há também a opção de abertura pelo servidor. É um streaming manual, sem cache ou armazenamento em disco, limitado a 128 MiB por resposta, duas conexões simultâneas no total e uma por provedor. A transmissão usa HTTPS, destino de provedor permitido, resolução IPv4 pública, sem redirecionamentos, sem encaminhar cookies, sem reexecutar HTML ou JavaScript, e respeita suspensões do provedor. Apenas MIME de foto/vídeo suportado é aceito. A opção de transmissão direta não é proxy de HTML. Para páginas completas, utilize o navegador isolado abaixo. O tráfego manual pelo servidor consome sua banda de internet.
+
+## Navegador isolado (opcional)
+
+Para abrir a página completa no servidor, instale o visualizador separado após instalar o SpiderPics:
+
+~~~bash
+bash install-viewer.sh
+~~~
+
+Requer Docker Compose, curl e acesso à internet para a construção da imagem. Não utiliza API paga nem publica porta adicional. Chromium e Playwright rodam sem root, com sandbox habilitado, filesystem de container somente leitura, perfil temporário em memória, rede isolada e relay HTTPS restrito a provedores e CDNs permitidos. A comunicação com o SpiderPics usa um socket Unix privado. O perfil seccomp oficial é obtido no instalador; uma falha de sandbox não é contornada.
+
+Nos itens autorizados, use **Abrir página pelo servidor**. O Chromium executa o HTML, JavaScript e recursos da página; o navegador do usuário recebe quadros de imagem e envia cliques, rolagem e teclas de navegação. Há uma sessão por vez, encerrada manualmente, após dois minutos de inatividade ou vinte minutos de duração máxima. Não há downloads de arquivos, perfil persistente, login automático, nem armazenamento de imagens ou vídeos em disco. Recursos de origens não permitidas podem não aparecer, e bloqueios do provedor são respeitados. A visualização por quadros não transmite áudio e não substitui um player de vídeo. Para reprodução normal, mantenha a abertura direta ou transmissão de mídia direta.
+
+Os serviços auxiliares ficam aguardando solicitações, mas o navegador só é iniciado por ação manual. A atualização padrão também atualiza o visualizador quando ele já estiver instalado. Para interromper o serviço auxiliar:
+
+~~~bash
+cd /opt/spiderpics-app/viewer
+docker compose -p spiderpics-viewer down
+~~~
 
 ## Worker de verificação
 
