@@ -202,7 +202,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("X-Frame-Options","DENY")
-        image_sources=" ".join("https://"+host for host in sorted(core.HOSTS))
+        image_sources=" ".join("https://"+host for host in sorted(core.PREVIEW_HOSTS))
         self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' "+image_sources+"; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
         if cookie: self.send_header("Set-Cookie",cookie)
         self.end_headers()
@@ -242,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
                 state={"catalog":"('approved','available','pending')","review":"('review')","unavailable":"('unavailable')"}[view]
                 term=p.get("q","")[:100]
                 kind=p.get("kind","")
-                if kind not in ("","image","video"): raise ValueError("Tipo inválido")
+                if kind not in ("","image","video","unknown","folder"): raise ValueError("Tipo inválido")
                 with core.db_open(DB) as db:
                     where=f"state IN {state} AND (title LIKE ? OR provider LIKE ?)"+(" AND kind=?" if kind else "")
                     args=("%"+term+"%","%"+term+"%")+((kind,) if kind else ())

@@ -81,6 +81,7 @@ Type=simple
 User=spiderpics
 Group=spiderpics
 EnvironmentFile=/etc/spiderpics.env
+EnvironmentFile=-/etc/spiderpics-metadata.env
 ExecStart=/usr/bin/python3 /opt/spiderpics-app/app.py
 Restart=on-failure
 RestartSec=8

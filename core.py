@@ -4,6 +4,7 @@ import http.client
 import json
 import re
 import random
+import os
 import sqlite3
 import time
 import urllib.parse
@@ -27,6 +28,9 @@ PROVIDERS = {
 # The host allowlist is exact, not suffix-based. Aliases are allowed for validation.
 SEARCH_DOMAINS = [h for hs in PROVIDERS.values() for h in hs if not h.startswith("www.")]
 HOSTS = {h: p for p, hs in PROVIDERS.items() for h in hs}
+# Additional exact sharing hosts; do not expand the configured search domains.
+HOSTS.update({"my.pcloud.com":"pCloud","e.pcloud.link":"pCloud","u.pcloud.link":"pCloud","disk.yandex.ru":"Yandex Disk","yadi.sk":"Yandex Disk"})
+PREVIEW_HOSTS={**HOSTS,"lh3.googleusercontent.com":"Google Drive"}
 DEFAULTS = {
     "interval_min": 30, "interval_max": 40, "timeout": 35, "pages": 0, "empty_pages": 2,
     "language": "all", "time_range": "", "guard_port": 8890,
@@ -67,6 +71,9 @@ def initialize(path):
         """)
         if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
             db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
+        media_columns={r["name"] for r in db.execute("PRAGMA table_info(media)")}
+        for column,definition in (("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER")):
+            if column not in media_columns: db.execute(f"ALTER TABLE media ADD COLUMN {column} {definition}")
         if "warnings_json" not in {r["name"] for r in db.execute("PRAGMA table_info(activity)")}:
             db.execute("ALTER TABLE activity ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]'")
         if first_durable_search:
@@ -131,7 +138,7 @@ def normalize_thumbnail(value, media_url):
     try:
         u=urllib.parse.urlsplit(value)
         media=urllib.parse.urlsplit(media_url)
-        if (u.scheme!="https" or u.hostname not in HOSTS or HOSTS[u.hostname]!=HOSTS.get(media.hostname)
+        if (u.scheme!="https" or u.hostname not in PREVIEW_HOSTS or PREVIEW_HOSTS[u.hostname]!=HOSTS.get(media.hostname)
                 or u.username or u.password or u.port not in (None,443) or not u.path or u.path=="/"):
             return ""
         return urllib.parse.urlunsplit(("https",u.hostname,u.path,u.query,""))
@@ -139,7 +146,7 @@ def normalize_thumbnail(value, media_url):
 
 def preview_url(row):
     """Return a link, never retrieve media bytes. Only render approved items."""
-    if row["state"] not in ("approved","available","pending"): return ""
+    if row["state"] not in ("approved","available","pending") or row["kind"] not in ("image","video"): return ""
     url=row["url"]
     thumb=normalize_thumbnail(row["thumbnail_url"],url)
     if thumb: return thumb
@@ -168,8 +175,7 @@ def candidate_from_result(row,domain):
     snippet=str(row.get("content") or "")[:800]
     text=title+" "+snippet
     if BLOCK_SIGNAL.search(text) or not PUBLIC_SIGNAL.search(text): return None
-    kind=classify(title,url)
-    if not kind: return None
+    kind=classify(title,url) or "unknown"
     return {"url":url,"title":title.strip() or "Mídia", "kind":kind,"provider":HOSTS[urllib.parse.urlsplit(url).hostname],"domain":domain,"thumbnail_url":normalize_thumbnail(row.get("thumbnail") or row.get("thumbnail_url"),url)}
 
 def non_media_extension(url):
@@ -219,7 +225,7 @@ def add_manual(db,url,title,kind,authorized,thumbnail=""):
     url=normalize_url(url)
     if not url: raise ValueError("Link HTTPS inválido, provedor não suportado ou chave MEGA ausente.")
     if excluded_url(db,url) or non_media_extension(url): raise ValueError("Link identificado como arquivo que não é foto ou vídeo.")
-    if kind not in ("image","video"): raise ValueError("Selecione foto ou vídeo.")
+    if kind not in ("image","video","unknown","folder"): raise ValueError("Tipo inválido.")
     host=urllib.parse.urlsplit(url).hostname
     title=str(title or "").strip()[:300] or "Mídia"
     thumb=normalize_thumbnail(thumbnail,url)
@@ -389,6 +395,109 @@ def log(db,kind,msg,warnings=None):
                (time.time(),kind,str(msg)[:350],json.dumps(warnings or [],ensure_ascii=False)))
     db.execute("DELETE FROM activity WHERE id NOT IN (SELECT id FROM activity ORDER BY id DESC LIMIT 500)")
 
+# Metadata APIs only. Never request a download endpoint, follow redirects, or open child items.
+METADATA_HOSTS={"www.googleapis.com","pixeldrain.com","api.pcloud.com","eapi.pcloud.com","cloud-api.yandex.net"}
+MAX_METADATA_BYTES=128*1024
+
+def metadata_json(host,path,timeout,headers=None):
+    if host not in METADATA_HOSTS: raise ValueError("Host de metadados inválido")
+    conn=http.client.HTTPSConnection(host,443,timeout=timeout)
+    try:
+        conn.request("GET",path,headers={"Accept":"application/json","User-Agent":"SpiderPics/0.1 (manual metadata)",**(headers or {})})
+        response=conn.getresponse()
+        if response.status!=200: return response.status,None
+        content=(response.getheader("Content-Type") or "").split(";",1)[0].strip().lower()
+        if content not in ("application/json","text/json"): return 200,None
+        raw=response.read(MAX_METADATA_BYTES+1)
+        if len(raw)>MAX_METADATA_BYTES: return 200,None
+        result=json.loads(raw)
+        return 200,result if isinstance(result,dict) else None
+    finally: conn.close()
+
+def metadata_value(provider,name,mime,size,folder=False,thumbnail="",category=None,restricted=False):
+    name=" ".join(name.split())[:300] if isinstance(name,str) else ""
+    mime=mime.split(";",1)[0].strip().lower()[:120] if isinstance(mime,str) else ""
+    if isinstance(size,str) and re.fullmatch(r"[0-9]{1,19}",size): size=int(size)
+    if type(size) is not int or not 0<=size<=9223372036854775807: size=None
+    kind="unknown"
+    if folder or mime=="application/vnd.google-apps.folder": kind="folder"
+    elif mime.startswith("image/"): kind="image"
+    elif mime.startswith("video/"): kind="video"
+    elif non_media_type(mime) or mime in ("application/vnd.google-apps.document","application/vnd.google-apps.spreadsheet","application/vnd.google-apps.presentation","application/vnd.google-apps.form","application/vnd.google-apps.drawing"): kind="nonmedia"
+    elif mime in ("","application/octet-stream") and type(category) is int:
+        if category==1: kind="image"
+        elif category==2: kind="video"
+        elif category in (3,4,5): kind="nonmedia"
+    if kind=="folder": state,detail="pending","Pasta identificada; conteúdo não catalogado."
+    elif kind=="nonmedia": state,detail="nonmedia",mime if mime and mime!="application/octet-stream" else "Categoria não-mídia do provedor"
+    elif kind in ("image","video"):
+        state="pending" if restricted else "available"
+        detail="Tipo confirmado; acesso ao arquivo não confirmado." if restricted else mime or "Tipo confirmado pelo provedor."
+    else: state,detail="pending","Tipo não confirmado pelos metadados."
+    return {"state":state,"kind":kind,"detail":detail,"metadata_source":provider,"metadata_name":name,"metadata_mime":mime,"metadata_size":size,"thumbnail":thumbnail}
+
+def metadata_error(provider,status):
+    return {"state":"pending","kind":None,"detail":f"{provider}: metadados indisponíveis (HTTP {status}).","metadata_source":provider}
+
+def provider_metadata(url,timeout):
+    """Retrieve only metadata for one approved link. None means use HEAD fallback."""
+    if normalize_url(url) is None: raise ValueError("Link inválido")
+    u=urllib.parse.urlsplit(url)
+    provider=HOSTS[u.hostname]
+    try:
+        if provider=="Google Drive":
+            folder=re.fullmatch(r"/(?:drive/(?:u/[0-9]+/)?folders)/[A-Za-z0-9_-]+/?",u.path)
+            if folder: return metadata_value(provider,"","",None,folder=True)
+            # A standard API key can access eligible public files; no OAuth/session scraping.
+            key=os.getenv("SPIDERPICS_GOOGLE_API_KEY","").strip()
+            if not key: return None
+            match=re.fullmatch(r"/file/d/([A-Za-z0-9_-]{1,150})(?:/(?:view|preview|edit))?/?",u.path)
+            file_id=match.group(1) if match else (urllib.parse.parse_qs(u.query).get("id",[""])[0] if u.path in ("/open","/uc") else "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,150}",file_id): return None
+            headers={"X-Goog-Api-Key":key}
+            rk=urllib.parse.parse_qs(u.query).get("resourcekey",[""])[0]
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,150}",rk):
+                headers["X-Goog-Drive-Resource-Keys"]=file_id+"/"+rk
+            fields="id,name,mimeType,size,thumbnailLink,trashed"
+            status,data=metadata_json("www.googleapis.com","/drive/v3/files/"+file_id+"?"+urllib.parse.urlencode({"fields":fields}),timeout,headers)
+            if status!=200: return metadata_error(provider,status)
+            if not data or data.get("id")!=file_id: return None
+            if data.get("trashed") is True: return metadata_error(provider,404)
+            return metadata_value(provider,data.get("name"),data.get("mimeType"),data.get("size"),thumbnail=normalize_thumbnail(data.get("thumbnailLink"),url))
+        if provider=="Pixeldrain":
+            match=re.fullmatch(r"/(?:u|api/file)/([A-Za-z0-9]{1,32})/?",u.path)
+            if not match: return None
+            file_id=match.group(1)
+            status,data=metadata_json("pixeldrain.com","/api/file/"+file_id+"/info",timeout)
+            if status!=200: return metadata_error(provider,status)
+            if not data or data.get("success") is not True or data.get("id")!=file_id: return None
+            thumb="/file/"+file_id+"/thumbnail"
+            preview="https://pixeldrain.com/api"+thumb if data.get("thumbnail_href")==thumb else ""
+            return metadata_value(provider,data.get("name"),data.get("mime_type"),data.get("size"),thumbnail=preview,restricted=bool(data.get("availability")) or data.get("can_download") is False)
+        if provider=="pCloud":
+            if u.path.rstrip("/")!="/publink/show": return None
+            code=urllib.parse.parse_qs(u.query).get("code",[""])[0]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,150}",code): return None
+            host="eapi.pcloud.com" if u.hostname=="e.pcloud.link" else "api.pcloud.com"
+            status,data=metadata_json(host,"/showpublink?"+urllib.parse.urlencode({"code":code}),timeout)
+            if status!=200: return metadata_error(provider,status)
+            if not data: return None
+            if data.get("result")!=0: return {"state":"pending","kind":None,"detail":"pCloud: metadados não disponíveis.","metadata_source":provider}
+            item=data.get("metadata")
+            if not isinstance(item,dict): return None
+            # API may include children. Never iterate or save them.
+            return metadata_value(provider,item.get("name"),item.get("contenttype"),item.get("size"),folder=item.get("isfolder") is True,category=item.get("category"))
+        if provider=="Yandex Disk":
+            if not re.fullmatch(r"/(?:d|i)/[A-Za-z0-9_-]{1,150}/?",u.path): return None
+            fields="name,mime_type,size,type"
+            status,data=metadata_json("cloud-api.yandex.net","/v1/disk/public/resources?"+urllib.parse.urlencode({"public_key":url,"fields":fields,"limit":0}),timeout)
+            if status!=200: return metadata_error(provider,status)
+            if not data or data.get("type") not in ("file","dir"): return None
+            return metadata_value(provider,data.get("name"),data.get("mime_type"),data.get("size"),folder=data.get("type")=="dir")
+    except (OSError,http.client.HTTPException,ValueError):
+        return {"state":"pending","kind":None,"detail":provider+": falha temporária na API de metadados.","metadata_source":provider}
+    return None
+
 def validate_link(url,timeout):
     """HEAD only; no downloads, redirects, authentication or folder traversal."""
     u=urllib.parse.urlsplit(url)
@@ -416,17 +525,46 @@ def validate_approved(db,mid,timeout):
     if not row: raise ValueError("Aprove uma mídia antes de validá-la.")
     banned=excluded_url(db,row["url"])
     reason=banned["reason"] if banned else non_media_extension(row["url"])
+    metadata=None
     if reason:
         state,detail="nonmedia",reason
     else:
-        try: state,detail=validate_link(row["url"],timeout)
-        except (OSError,http.client.HTTPException,ValueError): state,detail="pending","Falha temporária na consulta de metadados"
+        metadata=provider_metadata(row["url"],timeout)
+        if metadata is not None:
+            state,detail=metadata["state"],metadata["detail"]
+            if metadata.get("kind")=="unknown" and "metadata_name" in metadata:
+                try:
+                    fallback_state,fallback_detail=validate_link(row["url"],timeout)
+                    if fallback_state in ("available","nonmedia"):
+                        state,detail=fallback_state,fallback_detail
+                        metadata["kind"]=("image" if detail.startswith("image/") else "video") if state=="available" else "nonmedia"
+                        metadata["metadata_mime"]=detail
+                        metadata["metadata_source"]+=" + HTTP HEAD"
+                except (OSError,http.client.HTTPException,ValueError):
+                    pass
+        else:
+            try: state,detail=validate_link(row["url"],timeout)
+            except (OSError,http.client.HTTPException,ValueError): state,detail="pending","Falha temporária na consulta de metadados"
+    if metadata:
+        kind=metadata.get("kind")
+        if kind and kind!="nonmedia":
+            # Unknown metadata must not erase a previous confirmed type.
+            if kind!="unknown" or not (row["metadata_mime"].startswith(("image/","video/")) or row["kind"]=="folder"):
+                db.execute("UPDATE media SET kind=? WHERE id=?",(kind,mid))
+        if "metadata_name" in metadata:
+            db.execute("UPDATE media SET metadata_source=?,metadata_name=?,metadata_mime=?,metadata_size=? WHERE id=?",
+                       (metadata["metadata_source"],metadata["metadata_name"],metadata["metadata_mime"],metadata["metadata_size"],mid))
+            thumb=metadata.get("thumbnail","")
+            if thumb and kind in ("image","video") and state=="available":
+                db.execute("UPDATE media SET thumbnail_url=? WHERE id=?",(thumb,mid))
     if state=="nonmedia":
         exclude_url(db,row["url"],detail)
         detail="Lista negra: "+detail
-    elif state=="available":
+    elif state=="available" and not metadata:
         # HEAD confirms the actual type rather than trusting the initial title.
         kind="image" if detail.startswith("image/") else "video"
-        db.execute("UPDATE media SET kind=? WHERE id=?",(kind,mid))
+        db.execute("UPDATE media SET kind=?,metadata_source='HTTP HEAD',metadata_mime=? WHERE id=?",(kind,detail,mid))
+    if metadata and "metadata_name" not in metadata:
+        db.execute("UPDATE media SET metadata_source=? WHERE id=? AND metadata_source='' ",(metadata["metadata_source"],mid))
     db.execute("UPDATE media SET state=?,checked=?,detail=? WHERE id=?",(state,time.time(),detail,mid))
     return {"state":state,"detail":detail}

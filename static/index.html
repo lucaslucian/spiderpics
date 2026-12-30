@@ -29,7 +29,7 @@
       </div>
     </section>
     <section id="media" hidden>
-      <div class="toolbar"><input id="search" type="search" placeholder="Pesquisar título ou provedor" aria-label="Pesquisar mídias"><select id="type-filter" aria-label="Tipo"><option value="">Todos os tipos</option><option value="image">Fotos</option><option value="video">Vídeos</option></select><button id="add-open" class="primary">Adicionar link</button></div>
+      <div class="toolbar"><input id="search" type="search" placeholder="Pesquisar título ou provedor" aria-label="Pesquisar mídias"><select id="type-filter" aria-label="Tipo"><option value="">Todos os tipos</option><option value="image">Fotos</option><option value="video">Vídeos</option><option value="unknown">Não identificados</option><option value="folder">Pastas</option></select><button id="add-open" class="primary">Adicionar link</button></div>
       <div id="media-info" class="muted"></div><div class="media-grid" id="media-grid"></div>
       <div class="pagination"><button id="previous">Anterior</button><span id="page-count"></span><button id="next">Próxima</button></div>
     </section>
@@ -43,6 +43,6 @@
     </form></section>
   </main>
 </div>
-<dialog id="add-dialog"><form id="add-form"><h2>Adicionar mídia</h2><label>Título<input id="add-title" maxlength="300" placeholder="Nome da mídia"></label><label>Link HTTPS<input id="add-url" type="url" required maxlength="2048" placeholder="https://..."></label><label>Link da miniatura (opcional)<input id="add-thumbnail" type="url" maxlength="2048" placeholder="https://..."></label><label>Tipo<select id="add-kind"><option value="image">Foto</option><option value="video">Vídeo</option></select></label><label class="check"><input type="checkbox" id="authorized" required> Confirmo que tenho autorização para catalogar esta mídia.</label><div class="actions"><button type="button" id="add-close">Cancelar</button><button type="submit" class="primary">Adicionar</button></div></form></dialog>
+<dialog id="add-dialog"><form id="add-form"><h2>Adicionar mídia</h2><label>Título<input id="add-title" maxlength="300" placeholder="Nome da mídia"></label><label>Link HTTPS<input id="add-url" type="url" required maxlength="2048" placeholder="https://..."></label><label>Link da miniatura (opcional)<input id="add-thumbnail" type="url" maxlength="2048" placeholder="https://..."></label><label>Tipo<select id="add-kind"><option value="unknown">Não identificado</option><option value="image">Foto</option><option value="video">Vídeo</option><option value="folder">Pasta</option></select></label><label class="check"><input type="checkbox" id="authorized" required> Confirmo que tenho autorização para catalogar esta mídia.</label><div class="actions"><button type="button" id="add-close">Cancelar</button><button type="submit" class="primary">Adicionar</button></div></form></dialog>
 <script src="/app.js"></script>
 </body></html>

@@ -159,6 +159,90 @@ class Tests(unittest.TestCase):
         params=urllib.parse.parse_qs(urllib.parse.urlsplit(requests[1]).query)
         self.assertEqual(params["q"],["site:drive.google.com"])
         self.assertNotIn("time_range",params)
+    def test_pixeldrain_metadata_and_preview_without_media_fetch(self):
+        url="https://pixeldrain.com/u/abc123"
+        payload={"success":True,"id":"abc123","name":"photo.png","size":321,"mime_type":"image/png","thumbnail_href":"/file/abc123/thumbnail","can_download":True}
+        with core.db_open(self.path) as db:
+            core.add_manual(db,url,"Unknown","unknown",True)
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            with patch.object(core,"metadata_json",return_value=(200,payload)) as api,patch.object(core,"validate_link") as head:
+                result=core.validate_approved(db,mid,5)
+                api.assert_called_once_with("pixeldrain.com","/api/file/abc123/info",5)
+                head.assert_not_called()
+            row=db.execute("SELECT * FROM media WHERE id=?",(mid,)).fetchone()
+            self.assertEqual((result["state"],row["kind"],row["metadata_size"],row["metadata_mime"]),("available","image",321,"image/png"))
+            self.assertEqual(core.preview_url(row),"https://pixeldrain.com/api/file/abc123/thumbnail")
+    def test_google_drive_optional_key_and_metadata(self):
+        url="https://drive.google.com/file/d/example/view?resourcekey=abc"
+        with patch.dict(core.os.environ,{"SPIDERPICS_GOOGLE_API_KEY":""}):
+            self.assertIsNone(core.provider_metadata(url,5))
+        with patch.dict(core.os.environ,{"SPIDERPICS_GOOGLE_API_KEY":"test-key"}),patch.object(core,"metadata_json",return_value=(200,{"id":"example","name":"video.mp4","mimeType":"video/mp4","size":"500","thumbnailLink":"https://lh3.googleusercontent.com/test"})) as api:
+            data=core.provider_metadata(url,5)
+            host,path,timeout,headers=api.call_args.args
+            self.assertEqual(host,"www.googleapis.com")
+            self.assertNotIn("test-key",path)
+            self.assertEqual(headers["X-Goog-Api-Key"],"test-key")
+            self.assertEqual(headers["X-Goog-Drive-Resource-Keys"],"example/abc")
+            self.assertEqual(data["kind"],"video")
+            self.assertEqual(data["metadata_size"],500)
+            self.assertEqual(data["thumbnail"],"https://lh3.googleusercontent.com/test")
+    def test_pcloud_folder_and_yandex_nonmedia(self):
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://e.pcloud.link/publink/show?code=abc","Link","unknown",True)
+            core.add_manual(db,"https://disk.yandex.com/d/example","Link","unknown",True)
+            ids=[r[0] for r in db.execute("SELECT id FROM media ORDER BY id")]
+            with patch.object(core,"metadata_json",return_value=(200,{"result":0,"metadata":{"isfolder":True,"name":"Folder","contents":[{"name":"do-not-catalog.jpg"}]}})) as api:
+                self.assertEqual(core.validate_approved(db,ids[0],5)["state"],"pending")
+                api.assert_called_once_with("eapi.pcloud.com","/showpublink?code=abc",5)
+            row=db.execute("SELECT * FROM media WHERE id=?",(ids[0],)).fetchone()
+            self.assertEqual(row["kind"],"folder")
+            self.assertEqual(core.preview_url(row),"")
+            with patch.object(core,"metadata_json",return_value=(200,{"type":"file","name":"document.pdf","mime_type":"application/pdf","size":12})) as api:
+                self.assertEqual(core.validate_approved(db,ids[1],5)["state"],"nonmedia")
+                host,path,timeout=api.call_args.args
+                self.assertEqual(host,"cloud-api.yandex.net")
+                self.assertIn("fields=name%2Cmime_type%2Csize%2Ctype",path)
+                self.assertNotIn("/download",path)
+            self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM non_media").fetchone()[0],1)
+    def test_inconclusive_metadata_falls_back_to_head(self):
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://pixeldrain.com/u/example","Link","unknown",True)
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            with patch.object(core,"metadata_json",return_value=(200,{"success":True,"id":"example","mime_type":"application/octet-stream","name":"Unknown"})),patch.object(core,"validate_link",return_value=("available","video/mp4")) as head:
+                self.assertEqual(core.validate_approved(db,mid,5)["state"],"available")
+                head.assert_called_once()
+            row=db.execute("SELECT * FROM media WHERE id=?",(mid,)).fetchone()
+            self.assertEqual((row["kind"],row["metadata_mime"],row["metadata_source"]),("video","video/mp4","Pixeldrain + HTTP HEAD"))
+    def test_metadata_denial_no_head_fallback(self):
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://pixeldrain.com/u/example","Link","unknown",True)
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            with patch.object(core,"metadata_json",return_value=(429,None)),patch.object(core,"validate_link") as head:
+                self.assertEqual(core.validate_approved(db,mid,5)["state"],"pending")
+                head.assert_not_called()
+            self.assertEqual(db.execute("SELECT count(*) FROM non_media").fetchone()[0],0)
+    def test_metadata_transport_limits_and_redirect(self):
+        class Resp:
+            def __init__(self,status,ctype,body): self.status=status;self.ctype=ctype;self.body=body
+            def getheader(self,name): return self.ctype
+            def read(self,limit): self.limit=limit;return self.body
+        for status,ctype,body in ((302,"application/json",b"{}"),(200,"image/png",b"not read"),(200,"application/json",b"x"*(core.MAX_METADATA_BYTES+1))):
+            response=Resp(status,ctype,body)
+            with patch.object(core.http.client,"HTTPSConnection") as conn:
+                conn.return_value.getresponse.return_value=response
+                self.assertEqual(core.metadata_json("pixeldrain.com","/api/file/x/info",5),(status,None))
+                conn.return_value.request.assert_called_once()
+                conn.return_value.close.assert_called_once()
+                if status!=200 or ctype!="application/json": self.assertFalse(hasattr(response,"limit"))
+                else: self.assertEqual(response.limit,core.MAX_METADATA_BYTES+1)
+    def test_unknown_publication_review_without_network(self):
+        row={"url":"https://drive.google.com/file/d/example","title":"Creative Commons collection","content":"Public domain"}
+        with core.db_open(self.path) as db,patch.object(core,"metadata_json") as network:
+            core.record_results(db,"drive.google.com",[row])
+            item=db.execute("SELECT * FROM media").fetchone()
+            self.assertEqual((item["kind"],item["state"]),("unknown","review"))
+            network.assert_not_called()
     def test_no_download_of_mega(self):
         self.assertEqual(core.validate_link("https://mega.nz/file/x#0123456789abcdefghijk",5)[0],"pending")
     def test_thumbnail_metadata_and_review(self):
