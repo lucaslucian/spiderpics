@@ -138,7 +138,7 @@ def update_classification(db,mid,confirmed_kind=None):
     row=db.execute("SELECT * FROM media WHERE id=?",(mid,)).fetchone()
     if not row: return
     # Only use confirmed type from provider or manually informed type, not old guesses.
-    kind=confirmed_kind or (row["kind"] if row["source"]=="manual" or row["metadata_mime"].startswith(("image/","video/")) or row["kind"]=="folder" else None)
+    kind=confirmed_kind or (row["kind"] if row["source"]=="manual" or row["manual_verified_at"] is not None or row["metadata_mime"].startswith(("image/","video/")) or row["kind"]=="folder" else None)
     result=classification(row["title"],row["url"],name=row["metadata_name"],mime=row["metadata_mime"],kind=kind)
     if result["kind"]=="unknown" and row["kind"] in ("image","video","folder") and result["category"]=="unknown":
         return
@@ -179,7 +179,7 @@ def initialize(path):
         if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
             db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
         media_columns={r["name"] for r in db.execute("PRAGMA table_info(media)")}
-        for column,definition in (("access_authorized","INTEGER NOT NULL DEFAULT 0"),("verification_result","TEXT NOT NULL DEFAULT ''"),("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER"),("category","TEXT NOT NULL DEFAULT 'unknown'"),("file_format","TEXT NOT NULL DEFAULT ''"),("classification_source","TEXT NOT NULL DEFAULT ''")):
+        for column,definition in (("access_authorized","INTEGER NOT NULL DEFAULT 0"),("verification_result","TEXT NOT NULL DEFAULT ''"),("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER"),("category","TEXT NOT NULL DEFAULT 'unknown'"),("file_format","TEXT NOT NULL DEFAULT ''"),("classification_source","TEXT NOT NULL DEFAULT ''"),("manual_verified_at","REAL")):
             if column not in media_columns: db.execute(f"ALTER TABLE media ADD COLUMN {column} {definition}")
         if "stats_json" not in {r["name"] for r in db.execute("PRAGMA table_info(search_runs)")}:
             db.execute("ALTER TABLE search_runs ADD COLUMN stats_json TEXT NOT NULL DEFAULT '{}'")
@@ -205,6 +205,14 @@ def initialize(path):
         if not db.execute("SELECT 1 FROM settings WHERE key='classification_v1'").fetchone():
             for item in db.execute("SELECT id FROM media WHERE state!='nonmedia'").fetchall(): update_classification(db,item["id"])
             db.execute("INSERT INTO settings VALUES('classification_v1','true')")
+        if not db.execute("SELECT 1 FROM settings WHERE key='approval_gate_v1'").fetchone():
+            # Preserve all records and prior authorization; unconfirmed catalogue items return to review/queue.
+            moved=db.execute("""UPDATE media SET state=CASE WHEN checked IS NULL OR verification_result IN ('','missing') THEN 'awaiting' ELSE 'review' END,
+                access_authorized=1
+                WHERE state IN ('approved','available','pending') AND manual_verified_at IS NULL
+                AND NOT (verification_result='available' AND kind IN ('image','video') AND checked IS NOT NULL)""").rowcount
+            db.execute("INSERT INTO settings VALUES('approval_gate_v1','true')")
+            if moved: log(db,"system",f"{moved} mídias sem confirmação anterior retornaram à revisão ou verificação; nenhum link foi apagado.")
         db.execute("CREATE INDEX IF NOT EXISTS media_category_idx ON media(state,category)")
         db.execute("INSERT OR IGNORE INTO settings VALUES('cursor','0')")
         db.execute("INSERT OR IGNORE INTO settings VALUES('last_search','0')")
@@ -499,7 +507,13 @@ def add_manual(db,url,title,kind,authorized,thumbnail=""):
     title=str(title or "").strip()[:300] or "Mídia"
     thumb=normalize_thumbnail(thumbnail,url)
     if thumbnail and not thumb: raise ValueError("Informe um link HTTPS de miniatura do mesmo provedor.")
-    db.execute("INSERT INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'manual','approved',?,?) ON CONFLICT(url) DO UPDATE SET state='approved',title=excluded.title,kind=excluded.kind,detail='',thumbnail_url=CASE WHEN excluded.thumbnail_url='' THEN media.thumbnail_url ELSE excluded.thumbnail_url END",(url,host,HOSTS[host],title,kind,time.time(),thumb))
+    db.execute("""INSERT INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url,access_authorized)
+        VALUES(?,?,?,?,?,'manual','awaiting',?,?,1)
+        ON CONFLICT(url) DO UPDATE SET
+        state=CASE WHEN media.state IN ('approved','available','pending') AND (media.manual_verified_at IS NOT NULL OR (media.verification_result='available' AND media.kind IN ('image','video') AND media.checked IS NOT NULL)) THEN media.state ELSE 'awaiting' END,
+        title=excluded.title,kind=CASE WHEN media.verification_result='available' OR media.manual_verified_at IS NOT NULL THEN media.kind ELSE excluded.kind END,
+        access_authorized=1,thumbnail_url=CASE WHEN excluded.thumbnail_url='' THEN media.thumbnail_url ELSE excluded.thumbnail_url END""",
+        (url,host,HOSTS[host],title,kind,time.time(),thumb))
 
     mid=db.execute("SELECT id FROM media WHERE url=?",(url,)).fetchone()[0]
     update_classification(db,mid)
@@ -508,11 +522,36 @@ def authorize_triage(db,mid,authorized=False):
     if authorized is not True: raise ValueError("Confirme a autorização para consultar este link.")
     return db.execute("UPDATE media SET state='awaiting',access_authorized=1,checked=NULL,detail='Autorização confirmada; aguardando metadados.' WHERE id=? AND state='triage'",(mid,)).rowcount
 
-def review(db,mid,approve,authorized=False):
-    if approve and authorized is not True: raise ValueError("Confirme a autorização.")
-    if approve:
-        return db.execute("UPDATE media SET state=CASE WHEN verification_result='available' THEN 'available' ELSE 'approved' END,access_authorized=1 WHERE id=? AND state='review'",(mid,)).rowcount
-    return db.execute("DELETE FROM media WHERE id=?",(mid,)).rowcount
+def approval_ready(row,cfg,now=None):
+    """A fresh automated media-type/availability indication, not proof of playback."""
+    now=time.time() if now is None else now
+    return bool(row["verification_result"]=="available" and row["kind"] in ("image","video")
+                and row["checked"] is not None and row["checked"]>=now-cfg["recheck_days"]*86400)
+
+def review(db,mid,approve,authorized=False,inspected=False,media_kind=None):
+    if not approve: return db.execute("DELETE FROM media WHERE id=?",(mid,)).rowcount
+    if authorized is not True: raise ValueError("Confirme a autorização.")
+    row=db.execute("SELECT * FROM media WHERE id=? AND state='review'",(mid,)).fetchone()
+    if not row: return 0
+    if approval_ready(row,get_settings(db)):
+        return db.execute("UPDATE media SET state='available',access_authorized=1 WHERE id=? AND state='review'",(mid,)).rowcount
+    if inspected is not True:
+        raise ValueError("Mídia sem verificação conclusiva ou recente. Inspecione o original ou envie para nova verificação.")
+    if not row["access_authorized"] or row["checked"] is None or row["verification_result"] not in ("pending","available"):
+        raise ValueError("Autorize a inspeção e aguarde a verificação inicial.")
+    if media_kind not in ("image","video") or row["kind"]=="folder":
+        raise ValueError("Confirme se o arquivo original é uma foto ou vídeo.")
+    return db.execute("""UPDATE media SET state='approved',access_authorized=1,manual_verified_at=?,kind=?,
+        category=CASE WHEN kind=? THEN category ELSE ? END,
+        file_format=CASE WHEN kind=? THEN file_format ELSE '' END,
+        metadata_mime=CASE WHEN kind=? THEN metadata_mime ELSE '' END,
+        classification_source='Inspeção manual' WHERE id=? AND state='review'""",
+        (time.time(),media_kind,media_kind,media_kind,media_kind,media_kind,mid)).rowcount
+
+def requeue_review(db,mid,authorized=False):
+    if authorized is not True: raise ValueError("Confirme a autorização para reverificar.")
+    # Preserve the checked timestamp and provider cooldown; the normal worker schedules it.
+    return db.execute("UPDATE media SET state='awaiting',access_authorized=1 WHERE id=? AND state='review'",(mid,)).rowcount
 
 def search_cooldown(db):
     cfg=get_settings(db)
@@ -1111,7 +1150,7 @@ def validate_approved(db,mid,timeout):
         kind=metadata.get("kind")
         if kind and kind!="nonmedia":
             # Unknown metadata must not erase a previous confirmed type.
-            if kind!="unknown" or not (row["metadata_mime"].startswith(("image/","video/")) or row["kind"]=="folder"):
+            if kind!="unknown" or not (row["metadata_mime"].startswith(("image/","video/")) or row["kind"]=="folder" or row["manual_verified_at"] is not None):
                 db.execute("UPDATE media SET kind=? WHERE id=?",(kind,mid))
         if "metadata_name" in metadata:
             db.execute("UPDATE media SET metadata_source=?,metadata_name=?,metadata_mime=?,metadata_size=? WHERE id=?",

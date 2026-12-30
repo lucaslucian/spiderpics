@@ -61,3 +61,12 @@ button.danger{color:var(--danger);border-color:#75454a}
 @media(max-width:520px){.toolbar select{flex:1;min-width:135px}.media-grid{grid-template-columns:minmax(0,1fr)}.preview-dialog{padding:10px}.preview-content{min-height:160px}.media-body h2{min-height:0}}
 
 #viewer-frame{width:auto;height:auto;max-width:100%;max-height:72vh;aspect-ratio:auto;object-fit:contain;margin:0 auto}
+
+.review-groups{margin:0 0 10px}
+.approval-controls{min-width:0;flex:1 1 auto}
+.manual-review{border:1px solid var(--line);padding:9px;border-radius:8px;font-size:13px}
+.manual-review summary{cursor:pointer;color:var(--accent)}
+.manual-review[open]{display:grid;gap:8px}
+.manual-review p{margin:6px 0}
+.manual-review label{font-size:12px}
+.media-meta .manual{background:#283640;color:#b8d4ed}

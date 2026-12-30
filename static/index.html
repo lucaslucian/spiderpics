@@ -35,8 +35,8 @@
       </div>
     </section>
     <section id="media" hidden>
-      <div class="toolbar"><input id="search" type="search" placeholder="Pesquisar título ou provedor" aria-label="Pesquisar mídias"><select id="type-filter" aria-label="Tipo"><option value="">Todos os tipos</option><option value="image">Fotos</option><option value="video">Vídeos</option><option value="unknown">Não identificados</option><option value="folder">Pastas</option></select><select id="category-filter" aria-label="Categoria"><option value="">Todas as categorias</option></select><select id="confidence-filter" aria-label="Confiança"><option value="">Toda identificação</option><option value="confirmed">Confirmada</option><option value="probable">Provável</option><option value="unknown">Não identificada</option></select><button id="media-refresh">Atualizar</button><button id="add-open" class="primary">Adicionar link</button></div>
-      <p id="media-authorization" class="media-authorization muted" hidden></p><div id="media-info" class="muted"></div><div class="media-grid" id="media-grid"></div>
+      <div class="toolbar"><input id="search" type="search" placeholder="Pesquisar título ou provedor" aria-label="Pesquisar mídias"><select id="type-filter" aria-label="Tipo"><option value="">Todos os tipos</option><option value="image">Fotos</option><option value="video">Vídeos</option><option value="unknown">Não identificados</option><option value="folder">Pastas</option></select><select id="category-filter" aria-label="Categoria"><option value="">Todas as categorias</option></select><select id="confidence-filter" aria-label="Confiança"><option value="">Toda identificação</option><option value="confirmed">Verificação recente</option><option value="manual">Inspeção manual</option><option value="probable">Não confirmada</option><option value="unknown">Não identificada</option></select><button id="media-refresh">Atualizar</button><button id="add-open" class="primary">Adicionar link</button></div>
+      <div id="review-groups" class="actions review-groups" hidden><button id="review-confirmed" class="primary">Confirmados</button><button id="review-inspection">Precisam de inspeção</button><button id="review-all" class="ghost">Todos</button></div><p id="media-authorization" class="media-authorization muted" hidden></p><div id="media-info" class="muted"></div><div class="media-grid" id="media-grid"></div>
       <div class="pagination"><button id="previous">Anterior</button><span id="page-count"></span><button id="next">Próxima</button></div>
     </section>
     <section id="settings" hidden><form id="settings-form">
@@ -54,20 +54,20 @@
     </form></section>
   </main>
 </div>
-<dialog id="add-dialog"><form id="add-form"><h2>Adicionar mídia</h2><label>Título<input id="add-title" maxlength="300" placeholder="Nome da mídia"></label><label>Link HTTPS<input id="add-url" type="url" required maxlength="2048" placeholder="https://..."></label><label>Link da miniatura (opcional)<input id="add-thumbnail" type="url" maxlength="2048" placeholder="https://..."></label><label>Tipo<select id="add-kind"><option value="unknown">Não identificado</option><option value="image">Foto</option><option value="video">Vídeo</option><option value="folder">Pasta</option></select></label><label class="check"><input type="checkbox" id="authorized" required> Confirmo que tenho autorização para catalogar esta mídia.</label><div class="actions"><button type="button" id="add-close">Cancelar</button><button type="submit" class="primary">Adicionar</button></div></form></dialog>
+<dialog id="add-dialog"><form id="add-form"><h2>Adicionar à verificação</h2><label>Título<input id="add-title" maxlength="300" placeholder="Nome da mídia"></label><label>Link HTTPS<input id="add-url" type="url" required maxlength="2048" placeholder="https://..."></label><label>Link da miniatura (opcional)<input id="add-thumbnail" type="url" maxlength="2048" placeholder="https://..."></label><label>Tipo<select id="add-kind"><option value="unknown">Não identificado</option><option value="image">Foto</option><option value="video">Vídeo</option><option value="folder">Pasta</option></select></label><label class="check"><input type="checkbox" id="authorized" required> Confirmo que tenho autorização para catalogar esta mídia.</label><div class="actions"><button type="button" id="add-close">Cancelar</button><button type="submit" class="primary">Enviar à verificação</button></div></form></dialog>
 <dialog id="preview-dialog" class="viewer-dialog preview-dialog">
   <div class="viewer-head"><div><h2 id="preview-title">Visualizar mídia</h2><p id="preview-status" class="muted" role="status"></p></div><div class="actions"><a id="preview-direct" target="_blank" rel="noopener noreferrer">Abrir diretamente</a><button id="preview-stream">Carregar pelo servidor</button><button id="preview-page">Página pelo servidor</button><button id="preview-close">Fechar</button></div></div>
   <div id="preview-content" class="preview-content"></div>
   <div class="preview-footer">
     <div class="actions"><button id="preview-prev">Anterior</button><button id="preview-next">Próxima</button></div>
-    <div id="preview-approval" class="actions" hidden><span class="muted">Ao aprovar, confirme que possui autorização para catalogar.</span><button id="preview-approve" class="primary">Aprovar</button></div>
+    <div id="preview-approval" class="actions" hidden></div>
   </div>
 </dialog>
 <dialog id="viewer-dialog" class="viewer-dialog">
   <div class="viewer-head"><div><h2>Navegador no servidor</h2><p id="viewer-status" class="muted" role="status"></p></div><div class="actions"><a id="viewer-direct" target="_blank" rel="noopener noreferrer">Abrir diretamente</a><button id="viewer-close">Fechar</button></div></div>
   <img id="viewer-frame" alt="Página renderizada no servidor; clique ou role para interagir" hidden>
   <div class="actions viewer-controls"><button id="viewer-up">Subir</button><button id="viewer-down">Descer</button><span class="muted">Sessão temporária · sem áudio · imagens transmitidas sob demanda</span></div>
-  <div id="viewer-approval" class="preview-footer" hidden><span class="muted">Ao aprovar, confirme que possui autorização para catalogar.</span><button id="viewer-approve" class="primary">Aprovar</button></div>
+  <div id="viewer-approval" class="preview-footer" hidden></div>
 </dialog>
 <script src="/app.js"></script>
 </body></html>

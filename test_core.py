@@ -4,6 +4,10 @@ from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 import core, app
 
+def add_catalog_fixture(db,url,title,kind,authorized,thumbnail=""):
+    core.add_manual(db,url,title,kind,authorized,thumbnail)
+    db.execute("UPDATE media SET state='approved',access_authorized=1,manual_verified_at=? WHERE url=?",(time.time(),core.normalize_url(url)))
+
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
@@ -100,7 +104,7 @@ class Tests(unittest.TestCase):
             self.assertFalse(core.excluded_url(db,url))
     def test_temporary_errors_do_not_delete_or_confirm_missing(self):
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://drive.google.com/file/d/missing","Photo","image",True)
+            add_catalog_fixture(db,"https://drive.google.com/file/d/missing","Photo","image",True)
             mid=db.execute("SELECT id FROM media").fetchone()[0]
             with patch.object(core,"provider_metadata",return_value=None):
                 for state,detail in (("unavailable","HTTP 404"),("pending","HTTP 403; acesso não confirmado"),("pending","HTTP 429"),("pending","Falha temporária"),("unavailable","HTTP 404")):
@@ -150,7 +154,7 @@ class Tests(unittest.TestCase):
             db.execute("DELETE FROM settings WHERE key='prefix_strategy_v1'")
             core.exclude_url(db,"https://drive.google.com/drive/my-drive","Página genérica do provedor, não é um link de mídia.")
             core.exclude_url(db,"https://drive.google.com/file/report.pdf","Extensão .pdf")
-            core.add_manual(db,"https://drive.google.com/file/d/manual","Licensed","image",True)
+            add_catalog_fixture(db,"https://drive.google.com/file/d/manual","Licensed","image",True)
             cfg=core.save_settings(db,{"domains":["drive.google.com"],"pages":1})
             run=core.begin_search(db)
             target=db.execute("SELECT * FROM search_targets").fetchone()
@@ -223,7 +227,7 @@ class Tests(unittest.TestCase):
     def test_share_page_not_advertised_as_direct_media(self):
         with core.db_open(self.path) as db:
             url="https://www.dropbox.com/scl/fi/example/photo.jpg"
-            core.add_manual(db,url,"Photo.jpg","image",True)
+            add_catalog_fixture(db,url,"Photo.jpg","image",True)
             row=db.execute("SELECT * FROM media WHERE url=?",(url,)).fetchone()
             self.assertEqual(core.preview_url(row),"")
             self.assertEqual(core.stream_target(row,"source"),"")
@@ -259,7 +263,7 @@ class Tests(unittest.TestCase):
         from unittest.mock import Mock
         from io import BytesIO
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://drive.google.com/public/demo.jpg","Authorized photo","image",True)
+            add_catalog_fixture(db,"https://drive.google.com/public/demo.jpg","Authorized photo","image",True)
             mid=db.execute("SELECT id FROM media").fetchone()[0]
         handler=object.__new__(app.Handler)
         handler.headers={}
@@ -345,7 +349,7 @@ class Tests(unittest.TestCase):
             core.save_search_page(db,run["id"],target,{"results":[{"url":"https://drive.google.com/file/d/old","title":"Public gallery"}]},cfg)
             cfg.pop("batch_pages")
             db.execute("UPDATE search_runs SET config=?",(json.dumps(cfg),))
-            core.add_manual(db,"https://drive.google.com/file/d/manual","My photo","image",True)
+            add_catalog_fixture(db,"https://drive.google.com/file/d/manual","My photo","image",True)
         core.initialize(self.path)
         with core.db_open(self.path) as db:
             self.assertEqual(core.active_search(db)["phase"],"processing")
@@ -384,7 +388,7 @@ class Tests(unittest.TestCase):
                 classify.assert_not_called()
             self.assertEqual((result["blocked"],result["newly_blocked"]),(1,0))
             self.assertEqual(db.execute("SELECT count(*) FROM non_media").fetchone()[0],1)
-            with self.assertRaises(ValueError): core.add_manual(db,url,"Report","image",True)
+            with self.assertRaises(ValueError): add_catalog_fixture(db,url,"Report","image",True)
     def test_unknown_links_not_blacklisted(self):
         rows=[{"url":"https://drive.google.com/file/d/x","title":"Unknown file"},{"url":"https://drive.google.com/file/d/y","title":"Public gallery photo.pdf","content":"Creative Commons"}]
         with core.db_open(self.path) as db:
@@ -396,8 +400,8 @@ class Tests(unittest.TestCase):
         self.assertTrue(core.non_media_type("application/pdf"))
     def test_head_non_media_blacklist_and_type_correction(self):
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://drive.google.com/file/d/x","Unknown","image",True)
-            core.add_manual(db,"https://drive.google.com/file/d/y","Unknown","image",True)
+            add_catalog_fixture(db,"https://drive.google.com/file/d/x","Unknown","image",True)
+            add_catalog_fixture(db,"https://drive.google.com/file/d/y","Unknown","image",True)
             items=db.execute("SELECT id,url FROM media ORDER BY id").fetchall()
             with patch.object(core,"validate_link",return_value=("nonmedia","application/pdf")):
                 self.assertEqual(core.validate_approved(db,items[0]["id"],5)["state"],"nonmedia")
@@ -413,7 +417,76 @@ class Tests(unittest.TestCase):
         with core.db_open(self.path) as db:
             with self.assertRaises(ValueError): core.add_manual(db,"https://drive.google.com/file/d/x","File","image",False)
             core.add_manual(db,"https://drive.google.com/file/d/x","File","image",True)
-            self.assertEqual(db.execute("SELECT state FROM media").fetchone()[0],"approved")
+            row=db.execute("SELECT * FROM media").fetchone()
+            self.assertEqual((row["state"],row["access_authorized"]),("awaiting",1))
+            self.assertEqual(core.review(db,row["id"],True,True),0)
+            with patch.object(core,"provider_metadata",return_value=None),patch.object(core,"validate_link",return_value=("available","image/png")):
+                self.assertEqual(core.validate_approved(db,row["id"],5)["state"],"review")
+            self.assertEqual(core.review(db,row["id"],True,True),1)
+
+    def test_approval_requires_fresh_verification_or_explicit_inspection(self):
+        url="https://drive.google.com/file/d/x"
+        with core.db_open(self.path) as db:
+            core.record_results(db,"drive.google.com",[{"url":url,"title":"Public gallery photo.jpg","content":"Creative Commons"}])
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            with patch.object(core,"provider_metadata",return_value=None),patch.object(core,"validate_link",return_value=("pending","Página HTML acessível; tipo de mídia não confirmado")):
+                self.assertEqual(core.validate_approved(db,mid,5)["state"],"review")
+            with self.assertRaises(ValueError): core.review(db,mid,True,True)
+            with self.assertRaises(ValueError): core.review(db,mid,True,True,True,"image")
+            core.authorize_review_access(db,mid,True)
+            with self.assertRaises(ValueError): core.review(db,mid,True,True,True,"unknown")
+            self.assertEqual(core.review(db,mid,True,True,True,"image"),1)
+            item=db.execute("SELECT * FROM media").fetchone()
+            self.assertEqual((item["state"],item["verification_result"],item["kind"]),("approved","pending","image"))
+            self.assertIsNotNone(item["manual_verified_at"])
+            self.assertFalse(core.approval_ready(item,core.get_settings(db)))
+
+    def test_stale_verification_requeue_preserves_check_time(self):
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://drive.google.com/file/d/old","Photo","image",True)
+            checked=time.time()-8*86400
+            db.execute("UPDATE media SET state='review',verification_result='available',checked=?",(checked,))
+            item=db.execute("SELECT * FROM media").fetchone()
+            self.assertFalse(core.approval_ready(item,core.get_settings(db)))
+            with self.assertRaises(ValueError): core.review(db,item["id"],True,True)
+            with self.assertRaises(ValueError): core.requeue_review(db,item["id"],False)
+            self.assertEqual(core.requeue_review(db,item["id"],True),1)
+            item=db.execute("SELECT * FROM media").fetchone()
+            self.assertEqual((item["state"],item["checked"]),("awaiting",checked))
+
+    def test_approval_migration_preserves_confirmed_and_requeues_unconfirmed(self):
+        with core.db_open(self.path) as db:
+            for suffix in ("ok","old","unchecked"):
+                core.add_manual(db,"https://drive.google.com/file/d/"+suffix,"Photo","image",True)
+            db.execute("UPDATE media SET state='approved'")
+            db.execute("UPDATE media SET checked=?,verification_result='available' WHERE url LIKE '%/ok'",(time.time(),))
+            db.execute("UPDATE media SET checked=?,verification_result='pending' WHERE url LIKE '%/old'",(time.time(),))
+            db.execute("DELETE FROM settings WHERE key='approval_gate_v1'")
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT state FROM media ORDER BY id")],["approved","review","awaiting"])
+            self.assertEqual(db.execute("SELECT count(*) FROM media WHERE access_authorized=1").fetchone()[0],3)
+
+    def test_review_groups_api_separates_recent_and_inconclusive(self):
+        with core.db_open(self.path) as db:
+            for suffix in ("ok","pending","old"):
+                core.add_manual(db,"https://drive.google.com/file/d/"+suffix,"Photo","image",True)
+            db.execute("UPDATE media SET state='review',checked=?,verification_result='pending'",(time.time(),))
+            db.execute("UPDATE media SET verification_result='available' WHERE url LIKE '%/ok'")
+            db.execute("UPDATE media SET verification_result='available',checked=? WHERE url LIKE '%/old'",(time.time()-8*86400,))
+        handler=object.__new__(app.Handler)
+        with patch.object(app,"DB",self.path),patch.object(app,"session_id",return_value="test"),patch.object(handler,"verify_request",return_value=True),patch.object(handler,"response") as response:
+            handler.path="/api/media?view=review&review_group=confirmed"
+            handler.do_GET()
+            items=response.call_args.args[1]["items"]
+            self.assertEqual(len(items),1)
+            self.assertTrue(items[0]["approval_ready"])
+            handler.path="/api/media?view=review&review_group=inspection"
+            handler.do_GET()
+            items=response.call_args.args[1]["items"]
+            self.assertEqual(len(items),2)
+            self.assertTrue(all(not r["approval_ready"] for r in items))
+
     def test_config_limits(self):
         with core.db_open(self.path) as db:
             with self.assertRaises(ValueError): core.save_settings(db,{"interval_min":10})
@@ -495,7 +568,7 @@ class Tests(unittest.TestCase):
         url="https://pixeldrain.com/u/abc123"
         payload={"success":True,"id":"abc123","name":"photo.png","size":321,"mime_type":"image/png","thumbnail_href":"/file/abc123/thumbnail","can_download":True}
         with core.db_open(self.path) as db:
-            core.add_manual(db,url,"Unknown","unknown",True)
+            add_catalog_fixture(db,url,"Unknown","unknown",True)
             mid=db.execute("SELECT id FROM media").fetchone()[0]
             with patch.object(core,"metadata_json",return_value=(200,payload)) as api,patch.object(core,"validate_link") as head:
                 result=core.validate_approved(db,mid,5)
@@ -520,7 +593,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(core.viewer_hints(b'<head><meta property="og:title" content="photo.jpg"><title>Google Drive</title></head>'),("photo.jpg","image"))
         self.assertEqual(core.viewer_hints(b'<head><meta property="og:title" content="film.mp4 - Google Drive"></head>'),("film.mp4","video"))
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://drive.google.com/file/d/test/view","Link","unknown",True)
+            add_catalog_fixture(db,"https://drive.google.com/file/d/test/view","Link","unknown",True)
             mid=db.execute("SELECT id FROM media").fetchone()[0]
             with patch.object(core,"validate_link",return_value=("pending","Página HTML acessível; tipo de mídia não confirmado")) as head,patch.object(core,"read_drive_viewer",return_value=(200,("report.pdf","unknown"))):
                 self.assertEqual(core.validate_approved(db,mid,5)["state"],"pending")
@@ -550,8 +623,8 @@ class Tests(unittest.TestCase):
                     self.assertFalse(hasattr(response,"limit"))
     def test_pcloud_folder_and_yandex_nonmedia(self):
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://e.pcloud.link/publink/show?code=abc","Link","unknown",True)
-            core.add_manual(db,"https://disk.yandex.com/d/example","Link","unknown",True)
+            add_catalog_fixture(db,"https://e.pcloud.link/publink/show?code=abc","Link","unknown",True)
+            add_catalog_fixture(db,"https://disk.yandex.com/d/example","Link","unknown",True)
             ids=[r[0] for r in db.execute("SELECT id FROM media ORDER BY id")]
             with patch.object(core,"metadata_json",return_value=(200,{"result":0,"metadata":{"isfolder":True,"name":"Folder","contents":[{"name":"do-not-catalog.jpg"}]}})) as api:
                 self.assertEqual(core.validate_approved(db,ids[0],5)["state"],"pending")
@@ -569,7 +642,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM non_media").fetchone()[0],1)
     def test_inconclusive_metadata_falls_back_to_head(self):
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://pixeldrain.com/u/example","Link","unknown",True)
+            add_catalog_fixture(db,"https://pixeldrain.com/u/example","Link","unknown",True)
             mid=db.execute("SELECT id FROM media").fetchone()[0]
             with patch.object(core,"metadata_json",return_value=(200,{"success":True,"id":"example","mime_type":"application/octet-stream","name":"Unknown"})),patch.object(core,"validate_link",return_value=("available","video/mp4")) as head:
                 self.assertEqual(core.validate_approved(db,mid,5)["state"],"available")
@@ -578,7 +651,7 @@ class Tests(unittest.TestCase):
             self.assertEqual((row["kind"],row["metadata_mime"],row["metadata_source"]),("video","video/mp4","Pixeldrain + HTTP HEAD"))
     def test_metadata_denial_no_head_fallback(self):
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://pixeldrain.com/u/example","Link","unknown",True)
+            add_catalog_fixture(db,"https://pixeldrain.com/u/example","Link","unknown",True)
             mid=db.execute("SELECT id FROM media").fetchone()[0]
             with patch.object(core,"metadata_json",return_value=(429,None)),patch.object(core,"validate_link") as head:
                 self.assertEqual(core.validate_approved(db,mid,5)["state"],"pending")
@@ -626,18 +699,18 @@ class Tests(unittest.TestCase):
             self.assertEqual(core.normalize_thumbnail(unsafe,url),"")
     def test_preview_fallback_and_manual_thumbnail(self):
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://drive.google.com/public/example.jpg","Photo","image",True)
-            core.add_manual(db,"https://drive.google.com/public/example.mp4","Video","video",True)
+            add_catalog_fixture(db,"https://drive.google.com/public/example.jpg","Photo","image",True)
+            add_catalog_fixture(db,"https://drive.google.com/public/example.mp4","Video","video",True)
             rows=db.execute("SELECT * FROM media ORDER BY id").fetchall()
             self.assertEqual(core.preview_url(rows[0]),rows[0]["url"])
             self.assertEqual(core.preview_url(rows[1]),"")
-            core.add_manual(db,rows[1]["url"],"Video","video",True,"https://drive.google.com/preview.jpg")
+            add_catalog_fixture(db,rows[1]["url"],"Video","video",True,"https://drive.google.com/preview.jpg")
             self.assertEqual(core.preview_url(db.execute("SELECT * FROM media WHERE kind='video'").fetchone()),"https://drive.google.com/preview.jpg")
             with self.assertRaises(ValueError):
-                core.add_manual(db,rows[1]["url"],"Video","video",True,"https://evil.invalid/thumb.jpg")
+                add_catalog_fixture(db,rows[1]["url"],"Video","video",True,"https://evil.invalid/thumb.jpg")
     def test_thumbnail_migration_preserves_existing_links(self):
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://drive.google.com/file/d/x","Photo","image",True)
+            add_catalog_fixture(db,"https://drive.google.com/file/d/x","Photo","image",True)
             db.execute("ALTER TABLE media DROP COLUMN thumbnail_url")
         core.initialize(self.path)
         core.initialize(self.path)
@@ -795,7 +868,7 @@ class Tests(unittest.TestCase):
     def test_validation_worker_skips_blocked_provider_and_keeps_search_clock(self):
         with core.db_open(self.path) as db:
             for url in ("https://drive.google.com/file/d/x","https://drive.google.com/file/d/y","https://pixeldrain.com/u/abc"):
-                core.add_manual(db,url,"Link","unknown",True)
+                add_catalog_fixture(db,url,"Link","unknown",True)
             cfg=core.get_settings(db)
             self.assertEqual(cfg["validation_block_hours"],24)
         clock=[100000.0]
@@ -825,7 +898,7 @@ class Tests(unittest.TestCase):
             with core.db_open(self.path) as db: self.assertTrue(core.validation_block(db,"Google Drive"))
     def test_validation_retry_after_and_manual_block(self):
         with core.db_open(self.path) as db:
-            core.add_manual(db,"https://pixeldrain.com/u/x","Link","unknown",True)
+            add_catalog_fixture(db,"https://pixeldrain.com/u/x","Link","unknown",True)
             mid=db.execute("SELECT id FROM media").fetchone()[0]
             cfg=core.get_settings(db)
             with patch.object(core.time,"time",return_value=100000):

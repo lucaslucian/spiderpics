@@ -320,7 +320,10 @@ def snapshot():
                     checkpoint.update(target)
                     if not target["deferred"]: checkpoint["resume_next"]=0
         quality=core.discovery_quality(db)
-        confidence={r["confidence"]:r["n"] for r in db.execute("""SELECT CASE WHEN verification_result='available' AND kind IN ('image','video') THEN 'confirmed' WHEN kind IN ('image','video') THEN 'probable' ELSE 'unknown' END AS confidence,count(*) AS n FROM media WHERE state IN ('triage','awaiting','review','approved','available','pending') GROUP BY confidence""")}
+        review_cutoff=time.time()-cfg["recheck_days"]*86400
+        review_confirmed=db.execute("SELECT count(*) FROM media WHERE state='review' AND verification_result='available' AND kind IN ('image','video') AND checked>=?",(review_cutoff,)).fetchone()[0]
+        review_groups={"confirmed":review_confirmed,"inspection":counts.get("review",0)-review_confirmed}
+        confidence={r["confidence"]:r["n"] for r in db.execute("""SELECT CASE WHEN verification_result='available' AND kind IN ('image','video') AND checked>=? THEN 'confirmed' WHEN manual_verified_at IS NOT NULL THEN 'manual' WHEN kind IN ('image','video') THEN 'probable' ELSE 'unknown' END AS confidence,count(*) AS n FROM media WHERE state IN ('triage','awaiting','review','approved','available','pending') GROUP BY confidence""",(review_cutoff,))}
         events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 20")]
         validation_events=[dict(r) for r in db.execute("SELECT * FROM activity WHERE kind='validation' ORDER BY id DESC LIMIT 20")]
         for event in events+validation_events: event["warnings"]=json.loads(event.pop("warnings_json"))
@@ -340,7 +343,7 @@ def snapshot():
     if validation.get("running") and validation.get("wait_until"):
         remaining=max(0,validation["wait_until"]-time.time())
         validation["message"]=f"Aguardando {remaining:.0f}s (intervalo sorteado: {validation.get('wait_delay',0)}s)."
-    return {"quality":quality,"confidence":confidence,"schedule":{"enabled":cfg["auto_search"],"hours":cfg["auto_hours"],"next_at":cfg["next_auto_at"]},"validation":validation,"validation_events":validation_events,"validation_queue":queue,"validation_blocks":blocks,"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches,"blacklist_count":blacklist_count}
+    return {"quality":quality,"confidence":confidence,"review_groups":review_groups,"schedule":{"enabled":cfg["auto_search"],"hours":cfg["auto_hours"],"next_at":cfg["next_auto_at"]},"validation":validation,"validation_events":validation_events,"validation_queue":queue,"validation_blocks":blocks,"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers,"searches":searches,"blacklist_count":blacklist_count}
 
 def session_id(handler):
     cookie=SimpleCookie()
@@ -586,20 +589,29 @@ class Handler(BaseHTTPRequestHandler):
                 kind=p.get("kind","")
                 if kind not in ("","image","video","unknown","folder"): raise ValueError("Tipo inválido")
                 confidence=p.get("confidence","")
-                if confidence not in ("","confirmed","probable","unknown"): raise ValueError("Confiança inválida")
+                if confidence not in ("","confirmed","manual","probable","unknown"): raise ValueError("Confiança inválida")
+                review_group=p.get("review_group","")
+                if review_group not in ("","confirmed","inspection") or review_group and view!="review": raise ValueError("Grupo de revisão inválido")
                 category=p.get("category","")
                 if category and category not in core.CATEGORIES: raise ValueError("Categoria inválida")
                 with core.db_open(DB) as db:
                     where=f"state IN {state} AND (title LIKE ? OR provider LIKE ? OR metadata_name LIKE ? OR file_format LIKE ?)"+(" AND kind=?" if kind else "")+(" AND category=?" if category else "")
                     args=("%"+term+"%",)*4+((kind,) if kind else ())+((category,) if category else ())
+                    cfg=core.get_settings(db)
+                    cutoff=time.time()-cfg["recheck_days"]*86400
+                    confirmed_sql="(verification_result='available' AND kind IN ('image','video') AND checked IS NOT NULL AND checked>=?)"
+                    if review_group:
+                        where+=" AND "+("NOT " if review_group=="inspection" else "")+confirmed_sql
+                        args+=(cutoff,)
                     if confidence:
-                        confidence_sql="CASE WHEN verification_result='available' AND kind IN ('image','video') THEN 'confirmed' WHEN kind IN ('image','video') THEN 'probable' ELSE 'unknown' END"
+                        confidence_sql="CASE WHEN verification_result='available' AND kind IN ('image','video') AND checked>=? THEN 'confirmed' WHEN manual_verified_at IS NOT NULL THEN 'manual' WHEN kind IN ('image','video') THEN 'probable' ELSE 'unknown' END"
                         where+=" AND ("+confidence_sql+")=?"
-                        args+=(confidence,)
+                        args+=(cutoff,confidence)
                     total=db.execute("SELECT count(*) FROM media WHERE "+where,args).fetchone()[0]
                     items=[dict(r) for r in db.execute("SELECT * FROM media WHERE "+where+" ORDER BY CASE WHEN verification_result='available' AND kind IN ('image','video') THEN 0 WHEN kind IN ('image','video') THEN 1 ELSE 2 END,id DESC LIMIT 30 OFFSET ?",args+((page-1)*30,))]
                 # Review records expose only metadata, not raw links, until authorization.
                 for item in items:
+                    item["approval_ready"]=core.approval_ready(item,cfg)
                     item["preview_url"]=core.preview_url(item)
                     item["server_page"]=core.media_access_allowed(item) and VIEWER_SOCKET.is_socket()
                     item["server_source"]=bool(core.stream_target(item,"source"))
@@ -654,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path=="/api/add":
                 with core.db_open(DB) as db:
                     core.add_manual(db,body.get("url"),body.get("title"),body.get("kind"),body.get("authorized"),body.get("thumbnail_url",""))
-                    core.log(db,"catalog","Link adicionado manualmente.")
+                    core.log(db,"catalog","Link manual encaminhado à verificação antes da revisão.")
             elif path=="/api/triage/authorize":
                 with core.db_open(DB) as db:
                     if core.authorize_triage(db,int(body["id"]),body.get("authorized")):
@@ -664,11 +676,17 @@ class Handler(BaseHTTPRequestHandler):
                     if not core.authorize_review_access(db,int(body["id"]),body.get("authorized")):
                         raise ValueError("Item não disponível para inspeção.")
                     core.log(db,"catalog","Acesso individual para revisão autorizado.")
+            elif path=="/api/review/requeue":
+                with core.db_open(DB) as db:
+                    if not core.requeue_review(db,int(body["id"]),body.get("authorized")):
+                        raise ValueError("Item não disponível para nova verificação.")
+                    core.log(db,"validation","Item de revisão encaminhado à nova verificação, respeitando o prazo do provedor.")
             elif path=="/api/review":
                 with core.db_open(DB) as db:
                     approved=body.get("approve") is True
-                    if core.review(db,int(body["id"]),approved,body.get("authorized")):
-                        core.log(db,"catalog","Mídia aprovada." if approved else "Mídia removida.")
+                    if core.review(db,int(body["id"]),approved,body.get("authorized"),body.get("inspected"),body.get("media_kind")):
+                        core.log(db,"catalog",("Mídia aprovada após inspeção manual." if body.get("inspected") is True else "Mídia aprovada após verificação.") if approved else "Mídia removida.")
+                    else: raise ValueError("Item não está mais disponível para esta ação.")
             elif path=="/api/validate":
                 if not VALIDATION_LOCK.acquire(blocking=False): raise ValueError("Já existe uma verificação em andamento.")
                 try:
