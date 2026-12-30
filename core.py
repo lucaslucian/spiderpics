@@ -31,11 +31,30 @@ SEARCH_DOMAINS = [h for hs in PROVIDERS.values() for h in hs if not h.startswith
 HOSTS = {h: p for p, hs in PROVIDERS.items() for h in hs}
 # Additional exact sharing hosts; do not expand the configured search domains.
 HOSTS.update({"my.pcloud.com":"pCloud","e.pcloud.link":"pCloud","u.pcloud.link":"pCloud","disk.yandex.ru":"Yandex Disk","yadi.sk":"Yandex Disk"})
+HOSTS["app.box.com"]="Box"
 PREVIEW_HOSTS={**HOSTS,"lh3.googleusercontent.com":"Google Drive"}
+SEARCH_PREFIXES = {
+    "drive.google.com": ("drive.google.com/file/d/",),
+    "photos.google.com": ("photos.google.com/share/", "photos.google.com/photo/"),
+    "photos.app.goo.gl": ("photos.app.goo.gl",),
+    "mega.nz": ("mega.nz/file/",),
+    "mega.co.nz": ("mega.co.nz/file/",),
+    "mediafire.com": ("mediafire.com/file/",),
+    "dropbox.com": ("www.dropbox.com/s/", "www.dropbox.com/scl/fi/"),
+    "onedrive.live.com": ("onedrive.live.com",),
+    "1drv.ms": ("1drv.ms",),
+    "4shared.com": ("www.4shared.com/photo/", "www.4shared.com/video/", "www.4shared.com/file/"),
+    "gofile.io": ("gofile.io/d/",),
+    "pixeldrain.com": ("pixeldrain.com/u/",),
+    "pcloud.com": ("my.pcloud.com/publink/show", "e.pcloud.link/publink/show", "u.pcloud.link/publink/show"),
+    "box.com": ("app.box.com/s/",),
+    "disk.yandex.com": ("disk.yandex.com/d/", "disk.yandex.com/i/"),
+    "drive.proton.me": ("drive.proton.me/urls/",),
+}
 DEFAULTS = {
     "interval_min": 30, "interval_max": 40, "timeout": 35, "pages": 0, "empty_pages": 2,
     "language": "all", "time_range": "", "guard_port": 8890,
-    "domains": SEARCH_DOMAINS.copy(), "terms": "",
+    "domains": SEARCH_DOMAINS.copy(), "terms": "", "search_prefixes": {k:list(v) for k,v in SEARCH_PREFIXES.items()},
     "validation_timeout": 20, "recheck_days": 7, "retry_hours": 24, "validation_block_hours":24, "validation_rate_hours":1,
 }
 IMAGE_EXT = r"\.(?:jpg|jpeg|png|webp|gif|avif|bmp|tiff?)(?:$|[\s?#])"
@@ -100,6 +119,19 @@ def initialize(path):
         db.execute("INSERT OR IGNORE INTO settings VALUES('next_search_at',?)",(json.dumps(legacy_deadline),))
         db.execute("INSERT OR IGNORE INTO settings VALUES('search_delay',?)",(json.dumps(legacy_delay),))
         db.execute("DELETE FROM settings WHERE key='interval'")
+        # One-time migration: old URL hashes marked generic cannot be individually reclassified.
+        # Keep all actual nonmedia exclusions, authorized catalogue entries and unprocessed pages.
+        if not db.execute("SELECT 1 FROM settings WHERE key='prefix_strategy_v1'").fetchone():
+            legacy=db.execute("SELECT 1 FROM search_runs LIMIT 1").fetchone()
+            cleared=db.execute("DELETE FROM non_media WHERE reason='Página genérica do provedor, não é um link de mídia.'").rowcount
+            db.execute("UPDATE media SET state='triage',detail='Formato reavaliado; autorização pendente.' WHERE state='nonmedia' AND detail IN ('Página genérica do provedor, não é um link de mídia.','Lista negra: Página genérica do provedor, não é um link de mídia.')")
+            db.execute("UPDATE search_runs SET phase=CASE WHEN EXISTS (SELECT 1 FROM search_pages p WHERE p.run_id=search_runs.id AND p.processed=0) THEN 'processing' ELSE 'complete' END,updated=? WHERE phase!='complete'",(time.time(),))
+            db.execute("DELETE FROM checkpoints")
+            db.execute("UPDATE settings SET value='0' WHERE key='cursor'")
+            db.execute("UPDATE settings SET value=? WHERE key='terms'",(json.dumps(""),))
+            db.execute("INSERT INTO settings VALUES('prefix_strategy_v1','true')")
+            if legacy or cleared:
+                log(db,"system",f"Busca por prefixos ativada. {cleared} exclusões genéricas antigas reavaliáveis; páginas pendentes preservadas. A próxima rodada nova começa do início.")
 
 def get_settings(db):
     return {r["key"]:json.loads(r["value"]) for r in db.execute("SELECT key,value FROM settings")}
@@ -125,6 +157,23 @@ def save_settings(db, incoming):
     terms=incoming.get("terms","")
     if not isinstance(terms,str) or len(terms)>150 or any(part.startswith(("!",":","site:")) for part in terms.split()): raise ValueError("Termos complementares inválidos")
     out["terms"]=terms.strip()
+    prefix_input=incoming.get("search_prefixes",get_settings(db).get("search_prefixes",DEFAULTS["search_prefixes"]))
+    if not isinstance(prefix_input,dict) or any(k not in SEARCH_DOMAINS for k in prefix_input): raise ValueError("Consultas inválidas")
+    prefixes={}
+    for domain in SEARCH_DOMAINS:
+        values=prefix_input.get(domain,DEFAULTS["search_prefixes"][domain])
+        if not isinstance(values,list) or not 1<=len(values)<=12: raise ValueError(f"{domain}: informe de 1 a 12 consultas")
+        parsed=[]
+        for value in values:
+            if not isinstance(value,str) or len(value)>180: raise ValueError(f"{domain}: prefixo inválido")
+            value=value.strip().removeprefix("site:").removeprefix("https://")
+            if not re.fullmatch(r"[a-z0-9.-]+(?:/[A-Za-z0-9_./-]*)?",value) or "//" in value or any(p in (".","..") for p in value.split("/")):
+                raise ValueError(f"{domain}: use apenas host e caminho público, sem parâmetros")
+            host=value.split("/",1)[0]
+            if HOSTS.get(host)!=HOSTS[domain]: raise ValueError(f"{domain}: use um host do mesmo provedor")
+            if value not in parsed: parsed.append(value)
+        prefixes[domain]=parsed
+    out["search_prefixes"]=prefixes
     for k,v in out.items():
         db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(k,json.dumps(v,ensure_ascii=False)))
     return out
@@ -140,7 +189,7 @@ def normalize_url(value):
             if not (re.fullmatch(r"/(?:file|folder)/[A-Za-z0-9_-]+/?",u.path) and re.fullmatch(r"[A-Za-z0-9_-]{16,100}",u.fragment or "")):
                 return None
         if u.path in ("","/") and not u.query: return None
-        return urllib.parse.urlunsplit(("https",host,u.path or "/",u.query,u.fragment if host in ("mega.nz","mega.co.nz") else ""))
+        return urllib.parse.urlunsplit(("https",host,u.path or "/",u.query,u.fragment if host in ("mega.nz","mega.co.nz","drive.proton.me") else ""))
     except ValueError: return None
 
 def normalize_thumbnail(value, media_url):
@@ -167,7 +216,8 @@ def preview_url(row):
     return ""
 
 def search_domain_match(domain,host):
-    return host==domain or (host=="www."+domain and HOSTS.get(host)==HOSTS.get(domain))
+    domain=domain.split("/",1)[0]
+    return host==domain or (host in HOSTS and domain in HOSTS and HOSTS[host]==HOSTS[domain] and host.removeprefix("www.")==domain.removeprefix("www."))
 
 def classify(title,url):
     text=title+" "+urllib.parse.urlsplit(url).path
@@ -186,14 +236,11 @@ def generic_provider_url(url):
     query=urllib.parse.parse_qs(u.query)
     provider=HOSTS.get(u.hostname)
     if provider=="Google Drive":
-        if re.fullmatch(r"/file/d/[A-Za-z0-9_-]{1,150}(?:/(?:view|preview|edit))?/?",u.path): return False
-        if re.fullmatch(r"/drive/(?:u/[0-9]+/)?folders/[A-Za-z0-9_-]{1,150}/?",u.path): return False
-        if u.path in ("/open","/uc") and re.fullmatch(r"[A-Za-z0-9_-]{1,150}",query.get("id",[""])[0]): return False
-        return True
-    if u.hostname=="photos.google.com":
-        return not bool(re.fullmatch(r"/(?:share|photo|album)/[A-Za-z0-9_-]{1,250}/?",u.path))
-    if provider=="Pixeldrain":
-        return not bool(re.fullmatch(r"/(?:u|l|d|api/file)/[A-Za-z0-9_-]{1,80}/?",u.path))
+        if re.fullmatch(r"drive/(?:u/[0-9]+/)?(?:my-drive|shared-with-me|recent|starred|trash|computers|search|priority|home|storage)",path.lower()): return True
+        if path.lower() in ("drive","file","file/d","drive/folders") or re.fullmatch(r"drive/u/[0-9]+(?:/folders)?",path.lower()): return True
+        if u.path in ("/open","/uc") and not query.get("id"): return True
+    if u.hostname=="photos.google.com" and path.lower() in ("photos","albums","sharing","share","photo","album","explore","collections","favorites","trash"): return True
+    if provider=="Pixeldrain" and path.lower() in ("u","l","d","api/file"): return True
     if provider=="Yandex Disk" and section in ("client","disk","settings","auth"): return True
     if provider=="pCloud" and path.lower()=="publink/show":
         return not bool(query.get("code"))
@@ -207,16 +254,19 @@ def generic_provider_url(url):
     return False
 
 def candidate_from_result(row,domain):
-    """Keep only result metadata with explicit evidence of public publication."""
+    """Record search metadata; only explicit publication signals allow pre-review checks."""
     if not isinstance(row,dict): return None
     url=normalize_url(row.get("url"))
     if not url or not search_domain_match(domain,urllib.parse.urlsplit(url).hostname) or generic_provider_url(url): return None
     title=str(row.get("title") or "")[:300]
     snippet=str(row.get("content") or "")[:800]
     text=title+" "+snippet
-    if BLOCK_SIGNAL.search(text) or not PUBLIC_SIGNAL.search(text): return None
+    if BLOCK_SIGNAL.search(text): return None
     kind=classify(title,url) or "unknown"
-    return {"url":url,"title":title.strip() or "Mídia", "kind":kind,"provider":HOSTS[urllib.parse.urlsplit(url).hostname],"domain":domain,"thumbnail_url":normalize_thumbnail(row.get("thumbnail") or row.get("thumbnail_url"),url)}
+    state="awaiting" if PUBLIC_SIGNAL.search(text) else "triage"
+    # Avoid exposing raw share URLs embedded in a search-engine title.
+    if state=="triage": title=re.sub(r"https?://[^\s]+","[link omitido]",title,flags=re.I)
+    return {"url":url,"title":title.strip() or "Mídia", "kind":kind,"provider":HOSTS[urllib.parse.urlsplit(url).hostname],"domain":domain,"state":state,"thumbnail_url":normalize_thumbnail(row.get("thumbnail") or row.get("thumbnail_url"),url) if state=="awaiting" else ""}
 
 def non_media_extension(url):
     # Only an explicit path suffix, not words in a title or an unknown sharing URL.
@@ -237,7 +287,7 @@ def exclude_url(db,url,reason):
     return inserted
 
 def record_results(db,domain,rows):
-    new=0; eligible=0; total=0; blocked=0; newly_blocked=0; invalid=0; unqualified=0; duplicates=0
+    new=0; eligible=0; total=0; blocked=0; newly_blocked=0; invalid=0; unqualified=0; duplicates=0; triage=0
     for row in rows:
         if not isinstance(row,dict):
             invalid+=1; continue
@@ -257,13 +307,20 @@ def record_results(db,domain,rows):
         new+=db.execute("INSERT OR IGNORE INTO seen VALUES(?,?)",(domain,digest)).rowcount
         c=candidate_from_result(row,domain)
         if c:
-            inserted=db.execute("INSERT OR IGNORE INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'search','awaiting',?,?)",(c["url"],domain,c["provider"],c["title"],c["kind"],time.time(),c["thumbnail_url"])).rowcount
-            eligible+=inserted
-            duplicates+=1-inserted
+            state=c["state"]
+            detail="Metadados do buscador; tipo não confirmado. Autorização pendente." if state=="triage" else ""
+            inserted=db.execute("INSERT OR IGNORE INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url,detail) VALUES(?,?,?,?,?,'search',?,?,?,?)",(c["url"],domain,c["provider"],c["title"],c["kind"],state,time.time(),c["thumbnail_url"],detail)).rowcount
+            if state=="awaiting":
+                promoted=0 if inserted else db.execute("UPDATE media SET state='awaiting',title=?,kind=?,detail='' WHERE url=? AND state='triage'",(c["title"],c["kind"],c["url"])).rowcount
+                eligible+=inserted+promoted
+                duplicates+=1-inserted-promoted
+            else:
+                triage+=inserted
+                duplicates+=1-inserted
             if c["thumbnail_url"]:
                 db.execute("UPDATE media SET thumbnail_url=? WHERE url=? AND thumbnail_url=''",(c["thumbnail_url"],c["url"]))
         else: unqualified+=1
-    return {"matched":total,"new":new,"eligible":eligible,"blocked":blocked,"newly_blocked":newly_blocked,"invalid":invalid,"unqualified":unqualified,"duplicates":duplicates}
+    return {"matched":total,"new":new,"eligible":eligible,"blocked":blocked,"newly_blocked":newly_blocked,"invalid":invalid,"unqualified":unqualified,"duplicates":duplicates,"triage":triage}
 
 def add_manual(db,url,title,kind,authorized,thumbnail=""):
     if authorized is not True: raise ValueError("Confirme que você possui autorização para acessar e catalogar a mídia.")
@@ -276,6 +333,10 @@ def add_manual(db,url,title,kind,authorized,thumbnail=""):
     thumb=normalize_thumbnail(thumbnail,url)
     if thumbnail and not thumb: raise ValueError("Informe um link HTTPS de miniatura do mesmo provedor.")
     db.execute("INSERT INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'manual','approved',?,?) ON CONFLICT(url) DO UPDATE SET state='approved',title=excluded.title,kind=excluded.kind,detail='',thumbnail_url=CASE WHEN excluded.thumbnail_url='' THEN media.thumbnail_url ELSE excluded.thumbnail_url END",(url,host,HOSTS[host],title,kind,time.time(),thumb))
+
+def authorize_triage(db,mid,authorized=False):
+    if authorized is not True: raise ValueError("Confirme a autorização para consultar este link.")
+    return db.execute("UPDATE media SET state='awaiting',checked=NULL,detail='Autorização confirmada; aguardando metadados.' WHERE id=? AND state='triage'",(mid,)).rowcount
 
 def review(db,mid,approve,authorized=False):
     if approve and authorized is not True: raise ValueError("Confirme a autorização.")
@@ -313,7 +374,7 @@ def begin_search(db):
     existing=active_search(db)
     if existing: return existing
     cfg=get_settings(db)
-    domains=cfg["domains"]
+    domains=list(dict.fromkeys(p for d in cfg["domains"] for p in cfg["search_prefixes"][d]))
     cursor=cfg.get("cursor",0)%len(domains)
     now=time.time()
     rid=db.execute("INSERT INTO search_runs(phase,config,created,updated) VALUES('collecting',?,?,?)",
@@ -369,7 +430,7 @@ def process_search_page(db,rid):
     stats=json.loads(run["stats_json"])
     for key,value in counts.items(): stats[key]=stats.get(key,0)+value
     db.execute("UPDATE search_runs SET updated=?,stats_json=? WHERE id=?",(time.time(),json.dumps(stats),rid))
-    log(db,"search",f"{row['domain']} · página {row['page']}: {counts['eligible']} na fila; {counts['blocked']} excluídos (genéricos/lista negra); {counts['invalid']} inválidos ou fora do domínio; {counts['unqualified']} sem indicação de publicação elegível; {counts['duplicates']} já catalogados.")
+    log(db,"search",f"{row['domain']} · página {row['page']}: {counts['eligible']} na fila; {counts['triage']} em triagem; {counts['blocked']} excluídos (genéricos/lista negra); {counts['invalid']} inválidos ou fora do domínio; {counts['unqualified']} restritos; {counts['duplicates']} duplicados.")
     return True
 
 def search_history(db):
@@ -389,7 +450,7 @@ def finish_search(db,rid):
     log(db,"search","Rodada manual concluída.")
 
 def guard_search(cfg,domain,page):
-    params={"q":"site:"+domain+(" "+cfg["terms"] if cfg["terms"] else ""),"format":"json","categories":"general","language":cfg["language"],"pageno":str(page),"safesearch":"1"}
+    params={"q":"site:"+("https://"+domain if "/" in domain else domain)+(" "+cfg["terms"] if cfg["terms"] else ""),"format":"json","categories":"general","language":cfg["language"],"pageno":str(page),"safesearch":"1"}
     if cfg["time_range"]: params["time_range"]=cfg["time_range"]
     conn=http.client.HTTPConnection("127.0.0.1",cfg["guard_port"],timeout=cfg["timeout"])
     try:
@@ -773,6 +834,7 @@ def validation_queue(db,cfg,now=None):
         WHERE m.state='awaiting'""",(now-cfg["retry_hours"]*3600,now)).fetchone()
     counts=dict(row)
     counts["retry"]=counts["total"]-counts["suspended"]-counts["ready"]
+    counts["triage"]=db.execute("SELECT count(*) FROM media WHERE state='triage'").fetchone()[0]
     return counts
 
 def validation_block(db,provider,now=None):

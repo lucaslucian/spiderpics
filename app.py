@@ -81,6 +81,15 @@ def run_discovery():
             run=core.begin_search(db)
             rid,phase=run["id"],run["phase"]
             cfg=json.loads(run["config"])
+        # Finish old durable pages once, then start the new prefix round on this manual click.
+        while phase=="processing" and "search_prefixes" not in cfg and not STOP.is_set():
+            set_job(domain=None,page=None,message="Tratando páginas restantes da rodada anterior.")
+            with core.db_open(DB) as db:
+                if core.process_search_page(db,rid): continue
+                core.finish_search(db,rid)
+                run=core.begin_search(db)
+                rid,phase=run["id"],run["phase"]
+                cfg=json.loads(run["config"])
         while phase=="collecting" and not STOP.is_set():
             # Recover and treat committed pages before fetching another page.
             while not STOP.is_set():
@@ -197,7 +206,7 @@ def run_validation():
                 queue=core.validation_queue(db,cfg) if not item else None
             if not item:
                 with JOB_LOCK: searching=JOB["running"]
-                reason=f"{queue['total']} na fila · {queue['suspended']} suspensos · {queue['retry']} aguardando nova tentativa."
+                reason=f"{queue['total']} na fila · {queue['triage']} em triagem · {queue['suspended']} suspensos · {queue['retry']} aguardando nova tentativa."
                 if searching:
                     message="Aguardando candidatos das próximas páginas. "+reason
                     set_validation_job(provider=None,wait_until=0,message=message)
@@ -244,7 +253,11 @@ def snapshot():
     with core.db_open(DB) as db:
         counts={r["state"]:r["n"] for r in db.execute("SELECT state,count(*) AS n FROM media GROUP BY state")}
         media_types={r["kind"]:r["n"] for r in db.execute("SELECT kind,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY kind")}
-        checkpoints=[dict(r) for r in db.execute("SELECT * FROM checkpoints ORDER BY domain")]
+        active=core.active_search(db)
+        cfg=core.get_settings(db)
+        targets={p for d in cfg["domains"] for p in cfg["search_prefixes"][d]}
+        if active: targets.update(r["domain"] for r in db.execute("SELECT domain FROM search_targets WHERE run_id=?",(active["id"],)))
+        checkpoints=[dict(r) for r in db.execute("SELECT * FROM checkpoints ORDER BY domain") if r["domain"] in targets]
         events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 20")]
         validation_events=[dict(r) for r in db.execute("SELECT * FROM activity WHERE kind='validation' ORDER BY id DESC LIMIT 20")]
         for event in events+validation_events: event["warnings"]=json.loads(event.pop("warnings_json"))
@@ -339,8 +352,8 @@ class Handler(BaseHTTPRequestHandler):
             elif route.path=="/api/media":
                 p=dict(urllib.parse.parse_qsl(route.query,max_num_fields=10))
                 view=p.get("view","catalog"); page=max(1,min(100000,int(p.get("page",1))))
-                if view not in ("catalog","review","unavailable"): raise ValueError("Filtro inválido")
-                state={"catalog":"('approved','available','pending')","review":"('review')","unavailable":"('unavailable')"}[view]
+                if view not in ("catalog","review","triage","unavailable"): raise ValueError("Filtro inválido")
+                state={"catalog":"('approved','available','pending')","review":"('review')","triage":"('triage')","unavailable":"('unavailable')"}[view]
                 term=p.get("q","")[:100]
                 kind=p.get("kind","")
                 if kind not in ("","image","video","unknown","folder"): raise ValueError("Tipo inválido")
@@ -353,7 +366,7 @@ class Handler(BaseHTTPRequestHandler):
                 for item in items:
                     item["preview_url"]=core.preview_url(item)
                     item.pop("thumbnail_url",None)
-                    if view=="review": item.pop("url",None)
+                    if view in ("review","triage"): item.pop("url",None)
                 self.response(200,{"items":items,"total":total,"page":page})
             else: self.response(404,{"error":"Página não encontrada"})
         except (ValueError,sqlite_error()): self.response(400,{"error":"Consulta inválida"})
@@ -405,6 +418,10 @@ class Handler(BaseHTTPRequestHandler):
                 with core.db_open(DB) as db:
                     core.add_manual(db,body.get("url"),body.get("title"),body.get("kind"),body.get("authorized"),body.get("thumbnail_url",""))
                     core.log(db,"catalog","Link adicionado manualmente.")
+            elif path=="/api/triage/authorize":
+                with core.db_open(DB) as db:
+                    if core.authorize_triage(db,int(body["id"]),body.get("authorized")):
+                        core.log(db,"catalog","Item de triagem autorizado e encaminhado à fila de verificação.")
             elif path=="/api/review":
                 with core.db_open(DB) as db:
                     approved=body.get("approve") is True

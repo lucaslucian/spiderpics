@@ -31,9 +31,18 @@ class Tests(unittest.TestCase):
     def test_mega_supplied_key(self):
         self.assertIsNone(core.normalize_url("https://mega.nz/file/example"))
         self.assertTrue(core.normalize_url("https://mega.nz/file/example#0123456789abcdefghijk"))
-    def test_unspecified_publication_not_catalogued(self):
+    def test_unspecified_publication_goes_to_triage_without_network(self):
         row={"url":"https://drive.google.com/file/d/x","title":"Beach photos.jpg","content":"Shared link"}
-        self.assertIsNone(core.candidate_from_result(row,"drive.google.com"))
+        self.assertEqual(core.candidate_from_result(row,"drive.google.com")["state"],"triage")
+        with core.db_open(self.path) as db,patch.object(core,"provider_metadata") as probe:
+            self.assertEqual(core.record_results(db,"drive.google.com",[row])["triage"],1)
+            mid=db.execute("SELECT id FROM media").fetchone()[0]
+            self.assertIsNone(core.next_validation_item(db,core.get_settings(db)))
+            self.assertEqual(core.review(db,mid,True,True),0)
+            with self.assertRaises(ValueError): core.authorize_triage(db,mid,False)
+            self.assertEqual(core.authorize_triage(db,mid,True),1)
+            self.assertEqual(core.next_validation_item(db,core.get_settings(db))["id"],mid)
+            probe.assert_not_called()
     def test_generic_provider_pages_filtered_before_network(self):
         urls=("https://drive.google.com/drive/my-drive","https://photos.google.com/settings","https://dropbox.com/help","https://pixeldrain.com/api","https://pcloud.com/pricing","https://mediafire.com/login","https://gofile.io/faq","https://onedrive.live.com/about","https://4shared.com/terms","https://box.com/support","https://disk.yandex.com/client","https://drive.proton.me/signup")
         with core.db_open(self.path) as db,patch.object(core,"provider_metadata") as metadata:
@@ -110,17 +119,79 @@ class Tests(unittest.TestCase):
         with core.db_open(self.path) as db:
             self.assertTrue(core.process_search_page(db,run["id"]))
             stats=core.search_history(db)[0]["stats"]
-            self.assertEqual([stats[k] for k in ("eligible","duplicates","unqualified","blocked","invalid")],[1,1,1,1,1])
+            self.assertEqual([stats[k] for k in ("eligible","duplicates","triage","unqualified","blocked","invalid")],[1,1,1,0,1,1])
             queue=core.validation_queue(db,core.get_settings(db))
-            self.assertEqual(queue,{"total":1,"suspended":0,"ready":1,"retry":0})
+            self.assertEqual(queue,{"total":1,"suspended":0,"ready":1,"retry":0,"triage":1})
             core.log(db,"validation","Teste do worker")
             core.record_validation_block(db,"Google Drive",{"detail":"HTTP 403"},core.get_settings(db))
             queue=core.validation_queue(db,core.get_settings(db))
-            self.assertEqual(queue,{"total":1,"suspended":1,"ready":0,"retry":0})
+            self.assertEqual(queue,{"total":1,"suspended":1,"ready":0,"retry":0,"triage":1})
         with patch.object(app,"DB",self.path):
             result=app.snapshot()
             self.assertEqual(len(result["validation_events"]),2)
             self.assertEqual(result["validation_queue"]["suspended"],1)
+    def test_editable_prefixes_and_independent_checkpoints(self):
+        self.assertEqual(set(core.SEARCH_DOMAINS),set(core.SEARCH_PREFIXES))
+        with core.db_open(self.path) as db:
+            for invalid in ("example.invalid/files/","drive.google.com/file/d/?key=x","drive.google.com/a/../b","http://drive.google.com/file/d/"):
+                with self.assertRaises(ValueError):
+                    core.save_settings(db,{"search_prefixes":{"drive.google.com":[invalid]}})
+            cfg=core.save_settings(db,{"domains":["drive.google.com"],"pages":1,"search_prefixes":{"drive.google.com":["site:https://drive.google.com/file/d/","drive.google.com/open"]}})
+            self.assertEqual(cfg["search_prefixes"]["drive.google.com"],["drive.google.com/file/d/","drive.google.com/open"])
+            run=core.begin_search(db)
+            targets=db.execute("SELECT domain,next_page FROM search_targets ORDER BY seq").fetchall()
+            self.assertEqual([tuple(r) for r in targets],[("drive.google.com/file/d/",1),("drive.google.com/open",1)])
+            cfg=core.save_settings(db,{"domains":["drive.google.com"],"search_prefixes":{"drive.google.com":["drive.google.com/file/d/"]}})
+            self.assertEqual(db.execute("SELECT count(*) FROM search_targets").fetchone()[0],2)
+    def test_prefix_migration_preserves_pending_and_nongeneric_exclusions(self):
+        with core.db_open(self.path) as db:
+            db.execute("DELETE FROM settings WHERE key='prefix_strategy_v1'")
+            core.exclude_url(db,"https://drive.google.com/drive/my-drive","Página genérica do provedor, não é um link de mídia.")
+            core.exclude_url(db,"https://drive.google.com/file/report.pdf","Extensão .pdf")
+            core.add_manual(db,"https://drive.google.com/file/d/manual","Licensed","image",True)
+            cfg=core.save_settings(db,{"domains":["drive.google.com"],"pages":1})
+            run=core.begin_search(db)
+            target=db.execute("SELECT * FROM search_targets").fetchone()
+            core.save_search_page(db,run["id"],target,{"results":[{"url":"https://drive.google.com/file/d/x","title":"Photo"}]},cfg)
+            # Simulate an old run whose configuration did not include prefixes.
+            cfg.pop("search_prefixes")
+            db.execute("UPDATE search_runs SET config=?",(json.dumps(cfg),))
+        core.initialize(self.path)
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            self.assertEqual(core.active_search(db)["phase"],"processing")
+            self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE payload IS NOT NULL AND processed=0").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM non_media").fetchone()[0],1)
+            self.assertTrue(core.excluded_url(db,"https://drive.google.com/file/report.pdf"))
+            self.assertEqual(db.execute("SELECT count(*) FROM media WHERE state='approved'").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM checkpoints").fetchone()[0],0)
+        app.STOP.clear()
+        with patch.object(app,"DB",self.path),patch.object(app.STOP,"wait",return_value=False),patch.object(core,"guard_search",return_value={"results":[]}) as search:
+            app.run_discovery()
+            search.assert_called_once()
+        with core.db_open(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM media WHERE state='triage'").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM search_runs WHERE phase='complete'").fetchone()[0],2)
+    def test_unknown_share_routes_not_blacklisted(self):
+        with core.db_open(self.path) as db:
+            url="https://drive.google.com/alternative/abc"
+            result=core.record_results(db,"drive.google.com/file/d/",[{"url":url,"title":"Foto"}])
+            self.assertEqual((result["triage"],result["blocked"]),(1,0))
+            self.assertFalse(core.excluded_url(db,url))
+    def test_triage_api_hides_link_and_preview(self):
+        url="https://drive.google.com/file/d/example"
+        with core.db_open(self.path) as db:
+            core.record_results(db,"drive.google.com",[{"url":url,"title":"Photo "+url,"thumbnail":"https://drive.google.com/thumbnail?id=example"}])
+        handler=object.__new__(app.Handler)
+        handler.path="/api/media?view=triage"
+        with patch.object(app,"DB",self.path),patch.object(app,"session_id",return_value="test"),patch.object(handler,"verify_request",return_value=True),patch.object(handler,"response") as response:
+            handler.do_GET()
+            self.assertEqual(response.call_args.args[0],200)
+            obj=response.call_args.args[1]["items"][0]
+            self.assertNotIn("url",obj)
+            self.assertNotIn("thumbnail_url",obj)
+            self.assertNotIn(url,obj["title"])
+            self.assertEqual(obj["preview_url"],"")
     def test_eligible_and_duplicate(self):
         row={"url":"https://drive.google.com/file/d/x","title":"Public gallery photograph.jpg","content":"Creative Commons"}
         with core.db_open(self.path) as db:
@@ -241,10 +312,10 @@ class Tests(unittest.TestCase):
             def getresponse(self):return Response(*responses.pop(0))
             def close(self):pass
         with patch.object(core.http.client,"HTTPConnection",Conn):
-            core.guard_search(dict(core.DEFAULTS),"drive.google.com",1)
+            core.guard_search(dict(core.DEFAULTS),"drive.google.com/file/d/",1)
         self.assertEqual(requests[0],"/status")
         params=urllib.parse.parse_qs(urllib.parse.urlsplit(requests[1]).query)
-        self.assertEqual(params["q"],["site:drive.google.com"])
+        self.assertEqual(params["q"],["site:https://drive.google.com/file/d/"])
         self.assertNotIn("time_range",params)
     def test_pixeldrain_metadata_and_preview_without_media_fetch(self):
         url="https://pixeldrain.com/u/abc123"
@@ -458,13 +529,13 @@ class Tests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],len(calls)-1)
                 self.assertEqual(db.execute("SELECT count(*) FROM search_pages WHERE processed=1").fetchone()[0],len(calls)-1)
             if len(calls)==1: app.STOP.set()
-            return {"results":[{"url":f"https://{domain}/file/d/{page}","title":"Public gallery photo.jpg","content":"Creative Commons"}],"unresponsive_engines":[]}
+            return {"results":[{"url":f"https://{domain}{page}","title":"Public gallery photo.jpg","content":"Creative Commons"}],"unresponsive_engines":[]}
         app.STOP.clear()
         with patch.object(app,"DB",self.path),patch.object(core,"guard_search",side_effect=response),patch.object(app.STOP,"wait",return_value=False):
             app.run_discovery()
             with core.db_open(self.path) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM search_pages").fetchone()[0],1)
-                self.assertEqual(db.execute("SELECT next_page FROM search_targets WHERE domain='drive.google.com'").fetchone()[0],2)
+                self.assertEqual(db.execute("SELECT next_page FROM search_targets WHERE domain='drive.google.com/file/d/'").fetchone()[0],2)
                 self.assertEqual(db.execute("SELECT phase FROM search_runs").fetchone()[0],"collecting")
                 self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],0)
             app.STOP.clear()
@@ -473,7 +544,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(len(calls),1) # startup performs no search
             self.assertFalse(app.JOB["running"])
             app.run_discovery()
-        self.assertEqual(calls,[("drive.google.com",1),("drive.google.com",2),("gofile.io",1),("gofile.io",2)])
+        self.assertEqual(calls,[("drive.google.com/file/d/",1),("drive.google.com/file/d/",2),("gofile.io/d/",1),("gofile.io/d/",2)])
         with core.db_open(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],4)
             self.assertEqual(db.execute("SELECT phase FROM search_runs").fetchone()[0],"complete")

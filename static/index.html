@@ -11,6 +11,7 @@
   <nav aria-label="Navegação">
     <button data-view="overview" class="nav active">Visão geral</button>
     <button data-view="catalog" class="nav">Catálogo</button>
+    <button data-view="triage" class="nav">Triagem <span id="triage-badge"></span></button>
     <button data-view="review" class="nav">Revisar <span id="review-badge"></span></button>
     <button data-view="settings" class="nav">Configurações</button>
   </nav><div class="side-end"><span class="status-dot"></span> Operação manual</div></aside>
@@ -18,16 +19,16 @@
     <header><div><h1 id="heading">Visão geral</h1><p id="subheading">Descoberta e catálogo de mídias</p></div><button id="logout" class="ghost">Sair</button></header>
     <div id="notice" class="notice" role="status" hidden></div>
     <section id="overview">
-      <div class="metrics"><article><span>Fotos</span><strong id="image-count">0</strong></article><article><span>Vídeos</span><strong id="video-count">0</strong></article><article><span>Aguardando verificação</span><strong id="awaiting-count">0</strong></article><article><span>Para revisar</span><strong id="review-count">0</strong></article><article><span>Disponíveis</span><strong id="available-count">0</strong></article><article><span>Lista negra</span><strong id="blacklist-count">0</strong></article></div>
+      <div class="metrics"><article><span>Fotos</span><strong id="image-count">0</strong></article><article><span>Vídeos</span><strong id="video-count">0</strong></article><article><span>Aguardando verificação</span><strong id="awaiting-count">0</strong></article><article><span>Em triagem</span><strong id="triage-count">0</strong></article><article><span>Para revisar</span><strong id="review-count">0</strong></article><article><span>Disponíveis</span><strong id="available-count">0</strong></article><article><span>Lista negra</span><strong id="blacklist-count">0</strong></article></div>
       <div class="panel job"><div><div class="section-label">Descoberta manual</div><h2 id="job-state">Parada</h2><p id="job-detail"></p></div><div class="actions"><button id="start" class="primary">Iniciar busca e verificação</button><button id="pause" disabled>Pausar</button><button id="reset" class="ghost">Redefinir posição</button></div></div>
       <div class="panel job"><div><div class="section-label">Verificação manual</div><h2 id="validation-state">Parada</h2><p id="validation-detail"></p><p id="validation-queue" class="muted"></p></div><div class="actions"><button id="validation-start" class="primary">Iniciar verificação</button><button id="validation-pause" disabled>Pausar</button></div></div>
       <article class="panel" id="validation-block-panel" hidden><h2>Provedores suspensos na verificação</h2><div class="table-wrap"><table><thead><tr><th>Provedor</th><th>Motivo</th><th>Suspenso até</th></tr></thead><tbody id="validation-blocks"></tbody></table></div></article>
       <article class="panel"><div class="section-head"><h2>Log da verificação</h2><span class="muted">Últimas 20 ações</span></div><div class="rows activity-log" id="validation-events"></div></article>
       <article class="panel"><div class="section-head"><h2>Atividade recente</h2><span class="muted">Últimas 20 ações</span></div><div class="rows activity-log" id="events"></div></article>
-      <article class="panel"><div class="section-head"><h2>Últimas buscas</h2><span class="muted">Histórico de rodadas</span></div><div class="table-wrap"><table><thead><tr><th>Início</th><th>Etapa</th><th>Domínios</th><th>Páginas salvas</th><th>Tratadas</th><th>Resultados</th><th>Na fila</th><th>Excluídos</th><th>Sem indicação elegível</th><th>Inválidos</th><th>Duplicados</th></tr></thead><tbody id="search-history"></tbody></table></div></article>
+      <article class="panel"><div class="section-head"><h2>Últimas buscas</h2><span class="muted">Histórico de rodadas</span></div><div class="table-wrap"><table><thead><tr><th>Início</th><th>Etapa</th><th>Consultas</th><th>Páginas salvas</th><th>Tratadas</th><th>Resultados</th><th>Na fila</th><th>Triagem</th><th>Excluídos</th><th>Restritos/sem indicação (antigo)</th><th>Inválidos</th><th>Duplicados</th></tr></thead><tbody id="search-history"></tbody></table></div></article>
       <div class="columns">
         <article class="panel"><h2>Provedores</h2><div id="provider-list" class="rows"></div></article>
-        <article class="panel"><h2>Posição da busca</h2><div class="table-wrap"><table><thead><tr><th>Domínio</th><th>Página</th><th>Estado</th></tr></thead><tbody id="checkpoints"></tbody></table></div></article>
+        <article class="panel"><h2>Posição da busca</h2><div class="table-wrap"><table><thead><tr><th>Consulta</th><th>Página</th><th>Estado</th></tr></thead><tbody id="checkpoints"></tbody></table></div></article>
       </div>
     </section>
     <section id="media" hidden>
@@ -39,7 +40,7 @@
       <div class="panel"><div class="section-head"><h2>Descoberta</h2><span class="tag">Apenas manual</span></div>
         <div class="fields" id="settings-fields"></div>
       </div>
-      <div class="panel"><h2>Compartilhadores</h2><div id="domain-fields" class="domain-grid"></div></div>
+      <div class="panel"><h2>Compartilhadores e consultas</h2><p class="muted">Uma consulta por linha, no formato host/caminho. Cada prefixo tem paginação própria. Sem parâmetros ou chaves.</p><div id="domain-fields" class="domain-grid"></div></div>
       <div class="panel"><h2>Validação manual</h2><div class="fields" id="validation-fields"></div></div>
       <button class="primary" type="submit">Salvar configurações</button>
     </form></section>
