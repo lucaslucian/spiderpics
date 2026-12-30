@@ -75,8 +75,10 @@ def initialize(path):
         if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
             db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
         media_columns={r["name"] for r in db.execute("PRAGMA table_info(media)")}
-        for column,definition in (("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER")):
+        for column,definition in (("verification_result","TEXT NOT NULL DEFAULT ''"),("metadata_source","TEXT NOT NULL DEFAULT ''"),("metadata_name","TEXT NOT NULL DEFAULT ''"),("metadata_mime","TEXT NOT NULL DEFAULT ''"),("metadata_size","INTEGER")):
             if column not in media_columns: db.execute(f"ALTER TABLE media ADD COLUMN {column} {definition}")
+        # Move legacy unverified discoveries into the pre-review queue; preserve approved items.
+        db.execute("UPDATE media SET state='awaiting' WHERE source='search' AND state='review' AND checked IS NULL")
         if "warnings_json" not in {r["name"] for r in db.execute("PRAGMA table_info(activity)")}:
             db.execute("ALTER TABLE activity ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]'")
         if first_durable_search:
@@ -154,7 +156,7 @@ def preview_url(row):
     thumb=normalize_thumbnail(row["thumbnail_url"],url)
     if thumb: return thumb
     if row["kind"]=="image" and (re.search(IMAGE_EXT,urllib.parse.urlsplit(url).path,re.I)
-                                  or (row["state"]=="available" and row["detail"].startswith("image/"))):
+                                  or (row["state"]=="available" and (row["detail"].startswith("image/") or row["metadata_mime"].startswith("image/")))):
         return normalize_thumbnail(url,url)
     return ""
 
@@ -169,11 +171,40 @@ def classify(title,url):
     if MEDIA_WORDS.search(title): return "image"
     return None
 
+def generic_provider_url(url):
+    """Ignore service navigation, not an unknown but potentially valid share link."""
+    u=urllib.parse.urlsplit(url)
+    path=urllib.parse.unquote(u.path).strip("/")
+    parts=path.lower().split("/")
+    section=parts[0] if parts else ""
+    query=urllib.parse.parse_qs(u.query)
+    provider=HOSTS.get(u.hostname)
+    if provider=="Google Drive":
+        if re.fullmatch(r"/file/d/[A-Za-z0-9_-]{1,150}(?:/(?:view|preview|edit))?/?",u.path): return False
+        if re.fullmatch(r"/drive/(?:u/[0-9]+/)?folders/[A-Za-z0-9_-]{1,150}/?",u.path): return False
+        if u.path in ("/open","/uc") and re.fullmatch(r"[A-Za-z0-9_-]{1,150}",query.get("id",[""])[0]): return False
+        return True
+    if u.hostname=="photos.google.com":
+        return not bool(re.fullmatch(r"/(?:share|photo|album)/[A-Za-z0-9_-]{1,250}/?",u.path))
+    if provider=="Pixeldrain":
+        return not bool(re.fullmatch(r"/(?:u|l|d|api/file)/[A-Za-z0-9_-]{1,80}/?",u.path))
+    if provider=="Yandex Disk" and section in ("client","disk","settings","auth"): return True
+    if provider=="pCloud" and path.lower()=="publink/show":
+        return not bool(query.get("code"))
+    if not path:
+        # OneDrive sharing links can encode the item in the query on the root path.
+        return not (provider=="OneDrive" and any(query.get(k) for k in ("id","resid","authkey")))
+    generic={"about","about-us","account","accounts","auth","blog","careers","contact","contact-us","cookies","developer","developers","docs","documentation","faq","features","help","help-center","home","legal","login","log-in","logout","pricing","privacy","privacy-policy","register","search","security","settings","signin","sign-in","signup","sign-up","status","support","terms","terms-of-service","tos","upgrade","premium","apps"}
+    if section in generic: return True
+    if path.lower() in ("api","download","downloads","upload","uploads","shared","files","folders"): return True
+    # Unknown routes on other providers remain eligible for metadata inspection.
+    return False
+
 def candidate_from_result(row,domain):
     """Keep only result metadata with explicit evidence of public publication."""
     if not isinstance(row,dict): return None
     url=normalize_url(row.get("url"))
-    if not url or not search_domain_match(domain,urllib.parse.urlsplit(url).hostname): return None
+    if not url or not search_domain_match(domain,urllib.parse.urlsplit(url).hostname) or generic_provider_url(url): return None
     title=str(row.get("title") or "")[:300]
     snippet=str(row.get("content") or "")[:800]
     text=title+" "+snippet
@@ -209,7 +240,7 @@ def record_results(db,domain,rows):
         if excluded_url(db,url):
             blocked+=1
             continue
-        reason=non_media_extension(url)
+        reason=non_media_extension(url) or ("Página genérica do provedor, não é um link de mídia." if generic_provider_url(url) else "")
         if reason:
             blocked+=1
             newly_blocked+=exclude_url(db,url,reason)
@@ -218,7 +249,7 @@ def record_results(db,domain,rows):
         new+=db.execute("INSERT OR IGNORE INTO seen VALUES(?,?)",(domain,digest)).rowcount
         c=candidate_from_result(row,domain)
         if c:
-            eligible+=db.execute("INSERT OR IGNORE INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'search','review',?,?)",(c["url"],domain,c["provider"],c["title"],c["kind"],time.time(),c["thumbnail_url"])).rowcount
+            eligible+=db.execute("INSERT OR IGNORE INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'search','awaiting',?,?)",(c["url"],domain,c["provider"],c["title"],c["kind"],time.time(),c["thumbnail_url"])).rowcount
             if c["thumbnail_url"]:
                 db.execute("UPDATE media SET thumbnail_url=? WHERE url=? AND thumbnail_url=''",(c["thumbnail_url"],c["url"]))
     return {"matched":total,"new":new,"eligible":eligible,"blocked":blocked,"newly_blocked":newly_blocked}
@@ -238,7 +269,7 @@ def add_manual(db,url,title,kind,authorized,thumbnail=""):
 def review(db,mid,approve,authorized=False):
     if approve and authorized is not True: raise ValueError("Confirme a autorização.")
     if approve:
-        return db.execute("UPDATE media SET state='approved',detail='' WHERE id=? AND state='review'",(mid,)).rowcount
+        return db.execute("UPDATE media SET state=CASE WHEN verification_result='available' THEN 'available' ELSE 'approved' END WHERE id=? AND state='review'",(mid,)).rowcount
     return db.execute("DELETE FROM media WHERE id=?",(mid,)).rowcount
 
 def search_cooldown(db):
@@ -617,10 +648,11 @@ def validate_link(url,timeout):
     finally: c.close()
 
 def validate_approved(db,mid,timeout):
-    row=db.execute("SELECT * FROM media WHERE id=? AND state IN ('approved','available','pending')",(mid,)).fetchone()
-    if not row: raise ValueError("Aprove uma mídia antes de validá-la.")
+    row=db.execute("SELECT * FROM media WHERE id=? AND state IN ('awaiting','approved','available','pending')",(mid,)).fetchone()
+    if not row: raise ValueError("Mídia não elegível para verificação.")
+    precheck=row["state"]=="awaiting"
     banned=excluded_url(db,row["url"])
-    reason=banned["reason"] if banned else non_media_extension(row["url"])
+    reason=banned["reason"] if banned else ("Página genérica do provedor, não é um link de mídia." if precheck and generic_provider_url(row["url"]) else non_media_extension(row["url"]))
     metadata=None
     if reason:
         state,detail="nonmedia",reason
@@ -664,8 +696,20 @@ def validate_approved(db,mid,timeout):
         db.execute("UPDATE media SET kind=?,metadata_source='HTTP HEAD',metadata_mime=? WHERE id=?",(kind,detail,mid))
     if metadata and "metadata_name" not in metadata:
         db.execute("UPDATE media SET metadata_source=? WHERE id=? AND metadata_source='' ",(metadata["metadata_source"],mid))
-    db.execute("UPDATE media SET state=?,checked=?,detail=? WHERE id=?",(state,time.time(),detail,mid))
-    return {"state":state,"detail":detail,"blocked":metadata.get("blocked") if metadata else None}
+    verification_result=state
+    blocked=metadata.get("blocked") if metadata else None
+    if precheck and state!="nonmedia":
+        kind=db.execute("SELECT kind FROM media WHERE id=?",(mid,)).fetchone()["kind"]
+        temporary=bool(blocked or re.search(r"HTTP (401|403|429|451|5[0-9][0-9])\b|falha temporária|metadados não disponíveis|metadados indisponíveis",detail,re.I))
+        if temporary: state="awaiting"
+        elif verification_result=="unavailable": state="candidate_unavailable"
+        elif kind=="folder": state="candidate_folder"
+        else:
+            state="review"
+            if verification_result=="available": detail="Tipo confirmado: "+detail
+            else: detail="Não confirmado: "+detail
+    db.execute("UPDATE media SET state=?,checked=?,detail=?,verification_result=? WHERE id=?",(state,time.time(),detail,verification_result,mid))
+    return {"state":state,"detail":detail,"blocked":blocked}
 
 def validation_deadline(db):
     cfg=get_settings(db)
@@ -684,10 +728,10 @@ def begin_validation_attempt(db,cfg):
 def next_validation_item(db,cfg,now=None):
     if now is None: now=time.time()
     return db.execute("""SELECT id,provider,domain FROM media m
-        WHERE state IN ('approved','pending','available')
+        WHERE state IN ('awaiting','approved','pending','available')
         AND (checked IS NULL OR checked<=? - CASE WHEN state='available' THEN ? ELSE ? END)
         AND NOT EXISTS (SELECT 1 FROM validation_blocks b WHERE b.provider=m.provider AND b.until>?)
-        ORDER BY checked IS NOT NULL,checked,id LIMIT 1""",
+        ORDER BY CASE WHEN state='awaiting' THEN 0 ELSE 1 END,checked IS NOT NULL,checked,id LIMIT 1""",
         (now,cfg["recheck_days"]*86400,cfg["retry_hours"]*3600,now)).fetchone()
 
 def validation_block(db,provider,now=None):

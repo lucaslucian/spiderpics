@@ -152,12 +152,12 @@ def start_discovery():
 def set_validation_job(**values):
     with VALIDATION_JOB_LOCK: VALIDATION_JOB.update(values)
 
-def validate_one(mid):
+def validate_one(mid,allow_candidate=False):
     """Caller serializes the verification worker and manual single-item requests."""
     with core.db_open(DB) as db:
         cfg=core.get_settings(db)
         row=db.execute("SELECT * FROM media WHERE id=?",(mid,)).fetchone()
-        if not row or row["state"] not in ("approved","available","pending"): raise ValueError("Mídia não aprovada.")
+        if not row or row["state"] not in (("awaiting","approved","available","pending") if allow_candidate else ("approved","available","pending")): raise ValueError("Mídia não elegível para verificação.")
         now=time.time()
         if row["checked"] is not None:
             wait=cfg["recheck_days"]*86400 if row["state"]=="available" else cfg["retry_hours"]*3600
@@ -169,7 +169,8 @@ def validate_one(mid):
         if deadline>now: raise ValueError(f"Aguarde {int(deadline-now)+1}s para a próxima verificação.")
         delay=core.begin_validation_attempt(db,cfg)
         provider=row["provider"]
-        core.log(db,"catalog",f"{provider}: verificando link aprovado. Próximo intervalo: {delay}s.")
+        stage="candidato antes da revisão" if row["state"]=="awaiting" else "link aprovado"
+        core.log(db,"catalog",f"{provider}: verificando {stage}. Próximo intervalo: {delay}s.")
     with core.db_open(DB) as db:
         result=core.validate_approved(db,mid,cfg["validation_timeout"])
         core.validation_timing(db,delay,time.time()+delay)
@@ -188,7 +189,7 @@ def run_validation():
             if not item:
                 with JOB_LOCK: searching=JOB["running"]
                 if searching:
-                    set_validation_job(provider=None,wait_until=0,message="Aguardando itens aprovados disponíveis.")
+                    set_validation_job(provider=None,wait_until=0,message="Aguardando candidatos disponíveis.")
                     if VALIDATION_STOP.wait(5): break
                     continue
                 set_validation_job(provider=None,message="Rodada concluída: nenhum item elegível no momento.")
@@ -202,7 +203,7 @@ def run_validation():
             with VALIDATION_LOCK:
                 if VALIDATION_STOP.is_set(): break
                 set_validation_job(provider=item["provider"],wait_until=0,message="Consultando metadados.")
-                try: validate_one(item["id"])
+                try: validate_one(item["id"],allow_candidate=True)
                 except ValueError:
                     # A manual catalogue change may invalidate the chosen item.
                     continue
@@ -355,7 +356,12 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/logout":
                 with SESSION_LOCK: SESSIONS.pop(sid,None)
                 self.response(200,{"ok":True},cookie="spiderpics_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"); return
-            if path=="/api/start": start_discovery()
+            if path=="/api/start":
+                start_discovery()
+                with VALIDATION_JOB_LOCK: validation_running=VALIDATION_JOB["running"]
+                if not validation_running:
+                    try: start_validation()
+                    except ValueError: log_activity("catalog","Verificação individual em andamento; inicie o worker após a conclusão.")
             elif path=="/api/pause":
                 STOP.set()
                 log_activity("search","Pausa solicitada.")

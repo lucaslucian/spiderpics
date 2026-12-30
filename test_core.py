@@ -34,13 +34,48 @@ class Tests(unittest.TestCase):
     def test_unspecified_publication_not_catalogued(self):
         row={"url":"https://drive.google.com/file/d/x","title":"Beach photos.jpg","content":"Shared link"}
         self.assertIsNone(core.candidate_from_result(row,"drive.google.com"))
+    def test_generic_provider_pages_filtered_before_network(self):
+        urls=("https://drive.google.com/drive/my-drive","https://photos.google.com/settings","https://dropbox.com/help","https://pixeldrain.com/api","https://pcloud.com/pricing","https://mediafire.com/login","https://gofile.io/faq","https://onedrive.live.com/about","https://4shared.com/terms","https://box.com/support","https://disk.yandex.com/client","https://drive.proton.me/signup")
+        with core.db_open(self.path) as db,patch.object(core,"provider_metadata") as metadata:
+            for url in urls:
+                self.assertTrue(core.generic_provider_url(url),url)
+                host=urllib.parse.urlsplit(url).hostname
+                result=core.record_results(db,host,[{"url":url,"title":"Public gallery","content":"Creative Commons"}])
+                self.assertEqual((result["blocked"],result["eligible"]),(1,0),url)
+                self.assertTrue(core.excluded_url(db,core.normalize_url(url)),url)
+            self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],0)
+            metadata.assert_not_called()
+        for url in ("https://drive.google.com/file/d/x/view","https://photos.google.com/share/abc","https://dropbox.com/s/abc/photo.jpg","https://pixeldrain.com/u/abc","https://pcloud.com/publink/show?code=abc","https://gofile.io/d/abc","https://1drv.ms/u/s!abc","https://mega.nz/file/example#0123456789abcdefghijk"):
+            self.assertFalse(core.generic_provider_url(url),url)
+    def test_pre_review_validation_and_migration(self):
+        with core.db_open(self.path) as db:
+            for suffix in ("ok","blocked","old"):
+                core.record_results(db,"drive.google.com",[{"url":"https://drive.google.com/file/d/"+suffix,"title":"Public gallery","content":"Creative Commons"}])
+            ids=[r["id"] for r in db.execute("SELECT id FROM media ORDER BY id")]
+            db.execute("UPDATE media SET state='review' WHERE id=?",(ids[2],))
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM media WHERE id=?",(ids[2],)).fetchone()[0],"awaiting")
+            with patch.object(core,"provider_metadata",return_value=None),patch.object(core,"validate_link",return_value=("available","image/png")):
+                result=core.validate_approved(db,ids[0],5)
+            self.assertEqual(result["state"],"review")
+            row=db.execute("SELECT * FROM media WHERE id=?",(ids[0],)).fetchone()
+            self.assertEqual((row["kind"],row["metadata_mime"],row["verification_result"]),("image","image/png","available"))
+            with patch.object(core,"provider_metadata",return_value=None),patch.object(core,"validate_link",return_value=("pending","HTTP 429; acesso não confirmado")):
+                result=core.validate_approved(db,ids[1],5)
+            self.assertEqual(result["state"],"awaiting")
+            core.record_validation_block(db,"Google Drive",result,core.get_settings(db))
+            self.assertIsNone(core.next_validation_item(db,core.get_settings(db)))
+            self.assertEqual(core.review(db,ids[1],True,True),0)
+            self.assertEqual(core.review(db,ids[0],True,True),1)
+            self.assertEqual(db.execute("SELECT state FROM media WHERE id=?",(ids[0],)).fetchone()[0],"available")
     def test_eligible_and_duplicate(self):
         row={"url":"https://drive.google.com/file/d/x","title":"Public gallery photograph.jpg","content":"Creative Commons"}
         with core.db_open(self.path) as db:
             a=core.record_results(db,"drive.google.com",[row,row])
             self.assertEqual(a["eligible"],1)
             self.assertEqual(a["new"],1)
-            self.assertEqual(db.execute("SELECT state FROM media").fetchone()[0],"review")
+            self.assertEqual(db.execute("SELECT state FROM media").fetchone()[0],"awaiting")
     def test_sensitive_signal_blocks(self):
         row={"url":"https://drive.google.com/file/d/x","title":"Private video.mp4","content":"public domain"}
         self.assertIsNone(core.candidate_from_result(row,"drive.google.com"))
@@ -271,7 +306,7 @@ class Tests(unittest.TestCase):
         with core.db_open(self.path) as db,patch.object(core,"metadata_json") as network:
             core.record_results(db,"drive.google.com",[row])
             item=db.execute("SELECT * FROM media").fetchone()
-            self.assertEqual((item["kind"],item["state"]),("unknown","review"))
+            self.assertEqual((item["kind"],item["state"]),("unknown","awaiting"))
             network.assert_not_called()
     def test_no_download_of_mega(self):
         self.assertEqual(core.validate_link("https://mega.nz/file/x#0123456789abcdefghijk",5)[0],"pending")
@@ -284,7 +319,11 @@ class Tests(unittest.TestCase):
             item=db.execute("SELECT * FROM media").fetchone()
             self.assertEqual(item["thumbnail_url"],thumbnail)
             self.assertEqual(core.preview_url(item),"")
-            core.review(db,item["id"],True,True)
+            self.assertEqual(core.review(db,item["id"],True,True),0)
+            with patch.object(core,"provider_metadata",return_value=None),patch.object(core,"validate_link",return_value=("available","video/mp4")):
+                self.assertEqual(core.validate_approved(db,item["id"],5)["state"],"review")
+            self.assertEqual(core.preview_url(db.execute("SELECT * FROM media").fetchone()),"")
+            self.assertEqual(core.review(db,item["id"],True,True),1)
             self.assertEqual(core.preview_url(db.execute("SELECT * FROM media").fetchone()),thumbnail)
         for unsafe in ("https://evil.invalid/thumb.jpg","https://mega.nz/thumb.jpg","http://drive.google.com/thumb.jpg","https://drive.google.com:8443/thumb.jpg","javascript:alert(1)"):
             self.assertEqual(core.normalize_thumbnail(unsafe,url),"")
@@ -366,7 +405,7 @@ class Tests(unittest.TestCase):
             with core.db_open(self.path) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],0)
             if len(calls)==1: app.STOP.set()
-            return {"results":[{"url":f"https://{domain}/file/{page}","title":"Public gallery photo.jpg","content":"Creative Commons"}],"unresponsive_engines":[]}
+            return {"results":[{"url":f"https://{domain}/file/d/{page}","title":"Public gallery photo.jpg","content":"Creative Commons"}],"unresponsive_engines":[]}
         app.STOP.clear()
         with patch.object(app,"DB",self.path),patch.object(core,"guard_search",side_effect=response),patch.object(app.STOP,"wait",return_value=False):
             app.run_discovery()
