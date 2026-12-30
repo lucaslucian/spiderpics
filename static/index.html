@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SpiderPics</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<section id="login" class="login" hidden>
+  <form id="login-form" class="login-card">
+    <span class="brand-mark">SP</span><h1>SpiderPics</h1><label>Senha administrativa<input type="password" id="password" required autocomplete="current-password"></label><button class="primary" type="submit">Entrar</button><p class="feedback" id="login-error" role="alert"></p>
+  </form>
+</section>
+<div id="app" class="shell" hidden>
+  <aside class="sidebar"><div class="brand"><span class="brand-mark">SP</span><strong>Spider<span>Pics</span></strong></div>
+  <nav aria-label="Navegação">
+    <button data-view="overview" class="nav active">Visão geral</button>
+    <button data-view="catalog" class="nav">Catálogo</button>
+    <button data-view="review" class="nav">Revisar <span id="review-badge"></span></button>
+    <button data-view="unavailable" class="nav">Indisponíveis</button>
+    <button data-view="settings" class="nav">Configurações</button>
+  </nav><div class="side-end"><span class="status-dot"></span> Operação manual</div></aside>
+  <main>
+    <header><div><h1 id="heading">Visão geral</h1><p id="subheading">Descoberta e catálogo de mídias</p></div><button id="logout" class="ghost">Sair</button></header>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <section id="overview">
+      <div class="metrics"><article><span>Fotos</span><strong id="image-count">0</strong></article><article><span>Vídeos</span><strong id="video-count">0</strong></article><article><span>Para revisar</span><strong id="review-count">0</strong></article><article><span>Disponíveis</span><strong id="available-count">0</strong></article></div>
+      <div class="panel job"><div><div class="section-label">Descoberta manual</div><h2 id="job-state">Parada</h2><p id="job-detail"></p></div><div class="actions"><button id="start" class="primary">Iniciar / continuar</button><button id="pause" disabled>Pausar</button><button id="reset" class="ghost">Redefinir posição</button></div></div>
+      <div class="columns">
+        <article class="panel"><h2>Provedores</h2><div id="provider-list" class="rows"></div></article>
+        <article class="panel"><h2>Posição da busca</h2><div class="table-wrap"><table><thead><tr><th>Domínio</th><th>Página</th><th>Estado</th></tr></thead><tbody id="checkpoints"></tbody></table></div></article>
+      </div>
+      <article class="panel"><h2>Atividade recente</h2><div class="rows" id="events"></div></article>
+    </section>
+    <section id="media" hidden>
+      <div class="toolbar"><input id="search" type="search" placeholder="Pesquisar título ou provedor" aria-label="Pesquisar mídias"><select id="type-filter" aria-label="Tipo"><option value="">Todos os tipos</option><option value="image">Fotos</option><option value="video">Vídeos</option></select><button id="add-open" class="primary">Adicionar link</button></div>
+      <div id="media-info" class="muted"></div><div class="media-grid" id="media-grid"></div>
+      <div class="pagination"><button id="previous">Anterior</button><span id="page-count"></span><button id="next">Próxima</button></div>
+    </section>
+    <section id="settings" hidden><form id="settings-form">
+      <div class="panel"><div class="section-head"><h2>Descoberta</h2><span class="tag">Apenas manual</span></div>
+        <div class="fields" id="settings-fields"></div>
+      </div>
+      <div class="panel"><h2>Compartilhadores</h2><div id="domain-fields" class="domain-grid"></div></div>
+      <div class="panel"><h2>Validação manual</h2><div class="fields" id="validation-fields"></div></div>
+      <button class="primary" type="submit">Salvar configurações</button>
+    </form></section>
+  </main>
+</div>
+<dialog id="add-dialog"><form id="add-form"><h2>Adicionar mídia</h2><label>Título<input id="add-title" maxlength="300" placeholder="Nome da mídia"></label><label>Link HTTPS<input id="add-url" type="url" required maxlength="2048" placeholder="https://..."></label><label>Tipo<select id="add-kind"><option value="image">Foto</option><option value="video">Vídeo</option></select></label><label class="check"><input type="checkbox" id="authorized" required> Confirmo que tenho autorização para catalogar esta mídia.</label><div class="actions"><button type="button" id="add-close">Cancelar</button><button type="submit" class="primary">Adicionar</button></div></form></dialog>
+<script src="/app.js"></script>
+</body></html>
