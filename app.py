@@ -69,6 +69,9 @@ def set_job(**kw):
 def save_key(db,key,value):
     db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(key,json.dumps(value)))
 
+def log_activity(kind,message):
+    with core.db_open(DB) as db: core.log(db,kind,message)
+
 def run_discovery():
     try:
         with core.db_open(DB) as db:
@@ -86,14 +89,18 @@ def run_discovery():
                 page,empty=(1,0) if row["done"] else (row["page"],row["empty"])
                 db.execute("UPDATE checkpoints SET page=?,empty=?,done=0 WHERE domain=?",(page,empty,domain))
                 save_key(db,"cursor",idx)
+                core.log(db,"search",f"{domain}: retomando na página {page}.")
             for _ in range(cfg["pages"]):
                 if STOP.is_set(): break
                 with core.db_open(DB) as db:
                     last=core.get_settings(db).get("last_search",0)
                 wait=max(0,last+cfg["interval"]-time.time())
                 set_job(domain=domain,page=page,message=f"Aguardando intervalo de {wait:.0f}s." if wait else "Consultando Guard.")
+                if wait:
+                    log_activity("search",f"{domain} · página {page}: aguardando {wait:.0f}s para consultar.")
                 if STOP.wait(wait): break
                 set_job(message="Consultando Guard.")
+                log_activity("search",f"{domain} · página {page}: consultando SearXNG Guard.")
                 try:
                     data=core.guard_search(cfg,domain,page)
                 except Exception:
@@ -119,7 +126,9 @@ def run_discovery():
                     if done: break
             if STOP.is_set(): break
             with core.db_open(DB) as db: save_key(db,"cursor",(idx+1)%len(domains))
-        set_job(message="Busca pausada." if STOP.is_set() else "Rodada manual concluída.")
+        message="Busca pausada." if STOP.is_set() else "Rodada manual concluída."
+        log_activity("search",message)
+        set_job(message=message)
     except Exception:
         with core.db_open(DB) as db: core.log(db,"warning","Falha na operação manual; posição registrada até a última página concluída.")
         set_job(message="Falha na operação. Consulte os registros.")
@@ -138,7 +147,7 @@ def snapshot():
         counts={r["state"]:r["n"] for r in db.execute("SELECT state,count(*) AS n FROM media GROUP BY state")}
         media_types={r["kind"]:r["n"] for r in db.execute("SELECT kind,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY kind")}
         checkpoints=[dict(r) for r in db.execute("SELECT * FROM checkpoints ORDER BY domain")]
-        events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 25")]
+        events=[dict(r) for r in db.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 20")]
         providers=[dict(r) for r in db.execute("SELECT provider,count(*) AS n FROM media WHERE state IN ('approved','available','pending') GROUP BY provider ORDER BY n DESC")]
     with JOB_LOCK: job=dict(JOB)
     return {"job":job,"counts":counts,"types":media_types,"checkpoints":checkpoints,"events":events,"providers":providers}
@@ -183,7 +192,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("X-Frame-Options","DENY")
-        self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        image_sources=" ".join("https://"+host for host in sorted(core.HOSTS))
+        self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' "+image_sources+"; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
         if cookie: self.send_header("Set-Cookie",cookie)
         self.end_headers()
         try: self.wfile.write(body)
@@ -229,8 +239,10 @@ class Handler(BaseHTTPRequestHandler):
                     total=db.execute("SELECT count(*) FROM media WHERE "+where,args).fetchone()[0]
                     items=[dict(r) for r in db.execute("SELECT * FROM media WHERE "+where+" ORDER BY id DESC LIMIT 30 OFFSET ?",args+((page-1)*30,))]
                 # Review records expose only metadata, not raw links, until authorization.
-                if view=="review":
-                    for item in items: item.pop("url",None)
+                for item in items:
+                    item["preview_url"]=core.preview_url(item)
+                    item.pop("thumbnail_url",None)
+                    if view=="review": item.pop("url",None)
                 self.response(200,{"items":items,"total":total,"page":page})
             else: self.response(404,{"error":"Página não encontrada"})
         except (ValueError,sqlite_error()): self.response(400,{"error":"Consulta inválida"})
@@ -252,11 +264,15 @@ class Handler(BaseHTTPRequestHandler):
                 with SESSION_LOCK: SESSIONS.pop(sid,None)
                 self.response(200,{"ok":True},cookie="spiderpics_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"); return
             if path=="/api/start": start_discovery()
-            elif path=="/api/pause": STOP.set()
+            elif path=="/api/pause":
+                STOP.set()
+                log_activity("search","Pausa solicitada.")
             elif path=="/api/settings":
                 with JOB_LOCK:
                     if JOB["running"]: raise ValueError("Pause a busca antes de alterar as configurações.")
-                    with core.db_open(DB) as db: core.save_settings(db,body)
+                    with core.db_open(DB) as db:
+                        core.save_settings(db,body)
+                        core.log(db,"settings","Configurações atualizadas.")
             elif path=="/api/reset":
                 with JOB_LOCK:
                     if JOB["running"]: raise ValueError("Pause a busca antes de redefinir a posição.")
@@ -264,9 +280,14 @@ class Handler(BaseHTTPRequestHandler):
                         db.execute("DELETE FROM checkpoints"); save_key(db,"cursor",0)
                         core.log(db,"search","Posição da fila redefinida manualmente; catálogo e duplicatas preservados.")
             elif path=="/api/add":
-                with core.db_open(DB) as db: core.add_manual(db,body.get("url"),body.get("title"),body.get("kind"),body.get("authorized"))
+                with core.db_open(DB) as db:
+                    core.add_manual(db,body.get("url"),body.get("title"),body.get("kind"),body.get("authorized"),body.get("thumbnail_url",""))
+                    core.log(db,"catalog","Link adicionado manualmente.")
             elif path=="/api/review":
-                with core.db_open(DB) as db: core.review(db,int(body["id"]),body.get("approve") is True,body.get("authorized"))
+                with core.db_open(DB) as db:
+                    approved=body.get("approve") is True
+                    if core.review(db,int(body["id"]),approved,body.get("authorized")):
+                        core.log(db,"catalog","Mídia aprovada." if approved else "Mídia removida.")
             elif path=="/api/validate":
                 if not VALIDATION_LOCK.acquire(blocking=False): raise ValueError("Já existe uma verificação manual em andamento.")
                 try:
@@ -279,6 +300,7 @@ class Handler(BaseHTTPRequestHandler):
                             wait=cfg["recheck_days"]*86400 if row["state"]=="available" else cfg["retry_hours"]*3600
                             if time.time()-row["checked"]<wait: raise ValueError("Ainda não chegou o prazo de nova verificação.")
                         result=core.validate_approved(db,mid,cfg["validation_timeout"])
+                        core.log(db,"catalog","Validação manual: "+result["detail"])
                     self.response(200,result); return
                 finally: VALIDATION_LOCK.release()
             else: self.response(404,{"error":"Ação não encontrada"}); return
@@ -335,6 +357,7 @@ def main():
     STATE.mkdir(parents=True,exist_ok=True)
     if not AUTH.exists(): raise SystemExit("Configure a senha antes de iniciar.")
     core.initialize(DB)
+    log_activity("system","Serviço iniciado. Aguardando operação manual.")
     serve_interfaces(BIND_IPS,PORT)
 
 if __name__=="__main__": main()

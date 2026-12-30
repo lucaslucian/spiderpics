@@ -17,13 +17,14 @@ O instalador solicita os endereços IPv4 privados de escuta (separados por vírg
 ## Usar
 
 - **Visão geral → Iniciar / continuar**: começa uma rodada manual de descoberta, domínio por domínio, via Guard.
+- **Atividade recente**: últimas 20 ações, atualizadas a cada 3 segundos na visão geral.
 - **Pausar**: encerra após a consulta corrente; a posição fica persistida.
 - **Configurações**: intervalo de 90 s (mínimo), páginas por domínio, domínios habilitados, idioma, janela opcional (padrão nenhuma), termos complementares, porta local do Guard, timeouts e prazos mínimos de reverificação manual.
 - **Revisar**: resultados com indicação explícita de publicação em metadados; aprovação exige autorização.
 - **Catálogo → Adicionar link**: inclua um endereço HTTPS de provedor suportado que você tenha direito de catalogar. Links MEGA exigem chave completa fornecida.
 - **Verificar**: consulta manual de metadados HTTP HEAD para mídia aprovada. Não baixa os originais; não segue redirecionamentos, não abre pastas, não tenta autenticação nem adivinha chaves. HTML acessível não comprova que o arquivo está disponível. Para MEGA, confirme pelo site original.
 
-O projeto não presume que um resultado indexado seja consentimento de publicação: links sem indicação de divulgação não entram na área de revisão, e não são baixados ou expandidos automaticamente. O catálogo armazena apenas metadados aprovados ou candidatos para revisão. A primeira versão não extrai arquivos individuais de pastas, nem incorpora previews ou players remotos; as mídias aprovadas abrem no provedor original.
+O projeto não presume que um resultado indexado seja consentimento de publicação: links sem indicação de divulgação não entram na área de revisão, e não são baixados ou expandidos automaticamente. O catálogo armazena apenas metadados aprovados ou candidatos para revisão. Não extrai arquivos individuais de pastas. O catálogo pode exibir miniaturas de mídias aprovadas diretamente no navegador quando o provedor fornece um link de prévia, ou quando um link de imagem é direto. Nenhuma foto, vídeo ou miniatura é baixada, intermediada ou armazenada pelo servidor SpiderPics; apenas URLs e metadados ficam no banco. Previews bloqueados ou indisponíveis exibem um cartão padrão. Vídeos abrem no provedor original, sem player embutido.
 
 ## Atualizar
 

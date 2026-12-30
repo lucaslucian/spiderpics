@@ -21,11 +21,11 @@
     <section id="overview">
       <div class="metrics"><article><span>Fotos</span><strong id="image-count">0</strong></article><article><span>Vídeos</span><strong id="video-count">0</strong></article><article><span>Para revisar</span><strong id="review-count">0</strong></article><article><span>Disponíveis</span><strong id="available-count">0</strong></article></div>
       <div class="panel job"><div><div class="section-label">Descoberta manual</div><h2 id="job-state">Parada</h2><p id="job-detail"></p></div><div class="actions"><button id="start" class="primary">Iniciar / continuar</button><button id="pause" disabled>Pausar</button><button id="reset" class="ghost">Redefinir posição</button></div></div>
+      <article class="panel"><div class="section-head"><h2>Atividade recente</h2><span class="muted">Últimas 20 ações</span></div><div class="rows activity-log" id="events"></div></article>
       <div class="columns">
         <article class="panel"><h2>Provedores</h2><div id="provider-list" class="rows"></div></article>
         <article class="panel"><h2>Posição da busca</h2><div class="table-wrap"><table><thead><tr><th>Domínio</th><th>Página</th><th>Estado</th></tr></thead><tbody id="checkpoints"></tbody></table></div></article>
       </div>
-      <article class="panel"><h2>Atividade recente</h2><div class="rows" id="events"></div></article>
     </section>
     <section id="media" hidden>
       <div class="toolbar"><input id="search" type="search" placeholder="Pesquisar título ou provedor" aria-label="Pesquisar mídias"><select id="type-filter" aria-label="Tipo"><option value="">Todos os tipos</option><option value="image">Fotos</option><option value="video">Vídeos</option></select><button id="add-open" class="primary">Adicionar link</button></div>
@@ -42,6 +42,6 @@
     </form></section>
   </main>
 </div>
-<dialog id="add-dialog"><form id="add-form"><h2>Adicionar mídia</h2><label>Título<input id="add-title" maxlength="300" placeholder="Nome da mídia"></label><label>Link HTTPS<input id="add-url" type="url" required maxlength="2048" placeholder="https://..."></label><label>Tipo<select id="add-kind"><option value="image">Foto</option><option value="video">Vídeo</option></select></label><label class="check"><input type="checkbox" id="authorized" required> Confirmo que tenho autorização para catalogar esta mídia.</label><div class="actions"><button type="button" id="add-close">Cancelar</button><button type="submit" class="primary">Adicionar</button></div></form></dialog>
+<dialog id="add-dialog"><form id="add-form"><h2>Adicionar mídia</h2><label>Título<input id="add-title" maxlength="300" placeholder="Nome da mídia"></label><label>Link HTTPS<input id="add-url" type="url" required maxlength="2048" placeholder="https://..."></label><label>Link da miniatura (opcional)<input id="add-thumbnail" type="url" maxlength="2048" placeholder="https://..."></label><label>Tipo<select id="add-kind"><option value="image">Foto</option><option value="video">Vídeo</option></select></label><label class="check"><input type="checkbox" id="authorized" required> Confirmo que tenho autorização para catalogar esta mídia.</label><div class="actions"><button type="button" id="add-close">Cancelar</button><button type="submit" class="primary">Adicionar</button></div></form></dialog>
 <script src="/app.js"></script>
 </body></html>

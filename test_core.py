@@ -79,6 +79,47 @@ class Tests(unittest.TestCase):
         self.assertNotIn("time_range",params)
     def test_no_download_of_mega(self):
         self.assertEqual(core.validate_link("https://mega.nz/file/x#0123456789abcdefghijk",5)[0],"pending")
+    def test_thumbnail_metadata_and_review(self):
+        url="https://drive.google.com/file/d/x"
+        thumbnail="https://drive.google.com/thumbnail?id=x"
+        row={"url":url,"title":"Public gallery video.mp4","content":"Creative Commons","thumbnail":thumbnail}
+        with core.db_open(self.path) as db:
+            core.record_results(db,"drive.google.com",[row])
+            item=db.execute("SELECT * FROM media").fetchone()
+            self.assertEqual(item["thumbnail_url"],thumbnail)
+            self.assertEqual(core.preview_url(item),"")
+            core.review(db,item["id"],True,True)
+            self.assertEqual(core.preview_url(db.execute("SELECT * FROM media").fetchone()),thumbnail)
+        for unsafe in ("https://evil.invalid/thumb.jpg","https://mega.nz/thumb.jpg","http://drive.google.com/thumb.jpg","https://drive.google.com:8443/thumb.jpg","javascript:alert(1)"):
+            self.assertEqual(core.normalize_thumbnail(unsafe,url),"")
+    def test_preview_fallback_and_manual_thumbnail(self):
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://drive.google.com/public/example.jpg","Photo","image",True)
+            core.add_manual(db,"https://drive.google.com/public/example.mp4","Video","video",True)
+            rows=db.execute("SELECT * FROM media ORDER BY id").fetchall()
+            self.assertEqual(core.preview_url(rows[0]),rows[0]["url"])
+            self.assertEqual(core.preview_url(rows[1]),"")
+            core.add_manual(db,rows[1]["url"],"Video","video",True,"https://drive.google.com/preview.jpg")
+            self.assertEqual(core.preview_url(db.execute("SELECT * FROM media WHERE kind='video'").fetchone()),"https://drive.google.com/preview.jpg")
+            with self.assertRaises(ValueError):
+                core.add_manual(db,rows[1]["url"],"Video","video",True,"https://evil.invalid/thumb.jpg")
+    def test_thumbnail_migration_preserves_existing_links(self):
+        with core.db_open(self.path) as db:
+            core.add_manual(db,"https://drive.google.com/file/d/x","Photo","image",True)
+            db.execute("ALTER TABLE media DROP COLUMN thumbnail_url")
+        core.initialize(self.path)
+        core.initialize(self.path)
+        with core.db_open(self.path) as db:
+            row=db.execute("SELECT * FROM media").fetchone()
+            self.assertEqual(row["url"],"https://drive.google.com/file/d/x")
+            self.assertEqual(row["thumbnail_url"],"")
+    def test_recent_activity_limit(self):
+        with core.db_open(self.path) as db:
+            for i in range(30): core.log(db,"search",str(i))
+        with patch.object(app,"DB",self.path):
+            items=app.snapshot()["events"]
+        self.assertEqual(len(items),20)
+        self.assertEqual([x["message"] for x in items],[str(i) for i in range(29,9,-1)])
     def test_manual_discovery_checkpoint(self):
         with core.db_open(self.path) as db:
             core.save_settings(db,{"domains":["drive.google.com"],"pages":1})
@@ -89,6 +130,10 @@ class Tests(unittest.TestCase):
         with core.db_open(self.path) as db:
             self.assertEqual(db.execute("SELECT page FROM checkpoints").fetchone()[0],2)
             self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0],1)
+            messages=[r[0] for r in db.execute("SELECT message FROM activity ORDER BY id")]
+            self.assertTrue(any("consultando SearXNG Guard" in m for m in messages))
+            self.assertTrue(any("1 resultados" in m for m in messages))
+            self.assertEqual(messages[-1],"Rodada manual concluída.")
         self.assertFalse(app.JOB["running"])
     def test_unavailable_engines_preserve_checkpoint(self):
         with core.db_open(self.path) as db:

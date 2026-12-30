@@ -55,6 +55,8 @@ def initialize(path):
         CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY,url TEXT NOT NULL UNIQUE,domain TEXT NOT NULL,provider TEXT NOT NULL,title TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,checked REAL,detail TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,ts REAL NOT NULL,kind TEXT NOT NULL,message TEXT NOT NULL);
         """)
+        if "thumbnail_url" not in {r["name"] for r in db.execute("PRAGMA table_info(media)")}:
+            db.execute("ALTER TABLE media ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''")
         for k,v in DEFAULTS.items():
             db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v,ensure_ascii=False)))
         db.execute("INSERT OR IGNORE INTO settings VALUES('cursor','0')")
@@ -101,6 +103,29 @@ def normalize_url(value):
         return urllib.parse.urlunsplit(("https",host,u.path or "/",u.query,u.fragment if host in ("mega.nz","mega.co.nz") else ""))
     except ValueError: return None
 
+def normalize_thumbnail(value, media_url):
+    """Only supplied HTTPS preview links on the same supported provider."""
+    if not isinstance(value,str) or not value or len(value)>2048 or any(ord(c)<32 for c in value): return ""
+    try:
+        u=urllib.parse.urlsplit(value)
+        media=urllib.parse.urlsplit(media_url)
+        if (u.scheme!="https" or u.hostname not in HOSTS or HOSTS[u.hostname]!=HOSTS.get(media.hostname)
+                or u.username or u.password or u.port not in (None,443) or not u.path or u.path=="/"):
+            return ""
+        return urllib.parse.urlunsplit(("https",u.hostname,u.path,u.query,""))
+    except ValueError: return ""
+
+def preview_url(row):
+    """Return a link, never retrieve media bytes. Only render approved items."""
+    if row["state"] not in ("approved","available","pending"): return ""
+    url=row["url"]
+    thumb=normalize_thumbnail(row["thumbnail_url"],url)
+    if thumb: return thumb
+    if row["kind"]=="image" and (re.search(IMAGE_EXT,urllib.parse.urlsplit(url).path,re.I)
+                                  or (row["state"]=="available" and row["detail"].startswith("image/"))):
+        return normalize_thumbnail(url,url)
+    return ""
+
 def search_domain_match(domain,host):
     return host==domain or (host=="www."+domain and HOSTS.get(host)==HOSTS.get(domain))
 
@@ -123,7 +148,7 @@ def candidate_from_result(row,domain):
     if BLOCK_SIGNAL.search(text) or not PUBLIC_SIGNAL.search(text): return None
     kind=classify(title,url)
     if not kind: return None
-    return {"url":url,"title":title.strip() or "Mídia", "kind":kind,"provider":HOSTS[urllib.parse.urlsplit(url).hostname],"domain":domain}
+    return {"url":url,"title":title.strip() or "Mídia", "kind":kind,"provider":HOSTS[urllib.parse.urlsplit(url).hostname],"domain":domain,"thumbnail_url":normalize_thumbnail(row.get("thumbnail") or row.get("thumbnail_url"),url)}
 
 def record_results(db,domain,rows):
     new=0; eligible=0; total=0
@@ -136,17 +161,21 @@ def record_results(db,domain,rows):
         new+=db.execute("INSERT OR IGNORE INTO seen VALUES(?,?)",(domain,digest)).rowcount
         c=candidate_from_result(row,domain)
         if c:
-            eligible+=db.execute("INSERT OR IGNORE INTO media(url,domain,provider,title,kind,source,state,created) VALUES(?,?,?,?,?,'search','review',?)",(c["url"],domain,c["provider"],c["title"],c["kind"],time.time())).rowcount
+            eligible+=db.execute("INSERT OR IGNORE INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'search','review',?,?)",(c["url"],domain,c["provider"],c["title"],c["kind"],time.time(),c["thumbnail_url"])).rowcount
+            if c["thumbnail_url"]:
+                db.execute("UPDATE media SET thumbnail_url=? WHERE url=? AND thumbnail_url=''",(c["thumbnail_url"],c["url"]))
     return {"matched":total,"new":new,"eligible":eligible}
 
-def add_manual(db,url,title,kind,authorized):
+def add_manual(db,url,title,kind,authorized,thumbnail=""):
     if authorized is not True: raise ValueError("Confirme que você possui autorização para acessar e catalogar a mídia.")
     url=normalize_url(url)
     if not url: raise ValueError("Link HTTPS inválido, provedor não suportado ou chave MEGA ausente.")
     if kind not in ("image","video"): raise ValueError("Selecione foto ou vídeo.")
     host=urllib.parse.urlsplit(url).hostname
     title=str(title or "").strip()[:300] or "Mídia"
-    db.execute("INSERT INTO media(url,domain,provider,title,kind,source,state,created) VALUES(?,?,?,?,?,'manual','approved',?) ON CONFLICT(url) DO UPDATE SET state='approved',title=excluded.title,kind=excluded.kind,detail=''",(url,host,HOSTS[host],title,kind,time.time()))
+    thumb=normalize_thumbnail(thumbnail,url)
+    if thumbnail and not thumb: raise ValueError("Informe um link HTTPS de miniatura do mesmo provedor.")
+    db.execute("INSERT INTO media(url,domain,provider,title,kind,source,state,created,thumbnail_url) VALUES(?,?,?,?,?,'manual','approved',?,?) ON CONFLICT(url) DO UPDATE SET state='approved',title=excluded.title,kind=excluded.kind,detail='',thumbnail_url=CASE WHEN excluded.thumbnail_url='' THEN media.thumbnail_url ELSE excluded.thumbnail_url END",(url,host,HOSTS[host],title,kind,time.time(),thumb))
 
 def review(db,mid,approve,authorized=False):
     if approve and authorized is not True: raise ValueError("Confirme a autorização.")

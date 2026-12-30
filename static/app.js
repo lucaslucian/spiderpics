@@ -25,17 +25,29 @@ function rows(target,items,render,empty){target.replaceChildren();if(!items.leng
 async function refresh(){const d=await api('status');$('image-count').textContent=d.types.image||0;$('video-count').textContent=d.types.video||0;$('available-count').textContent=d.counts.available||0;$('review-count').textContent=d.counts.review||0;$('review-badge').textContent=d.counts.review||'';$('job-state').textContent=d.job.running?'Em execução':'Parada';$('job-detail').textContent=[d.job.domain,d.job.page?'Página '+d.job.page:'',d.job.message].filter(Boolean).join(' · ');$('start').disabled=d.job.running;$('pause').disabled=!d.job.running;$('reset').disabled=d.job.running;
 rows($('provider-list'),d.providers,r=>{let n=el('div',undefined,'row-item');n.append(el('span',r.provider),el('strong',r.n));return n;},'Nenhuma mídia aprovada.');
 $('checkpoints').replaceChildren();for(const r of d.checkpoints){let n=el('tr');n.append(el('td',r.domain),el('td',r.page),el('td',r.done?'Concluído':'Pendente'));$('checkpoints').append(n);}if(!d.checkpoints.length){let r=el('tr');let t=el('td','Nenhuma busca iniciada.','muted');t.colSpan=3;r.append(t);$('checkpoints').append(r);}
-rows($('events'),d.events,r=>{let n=el('div',undefined,'row-item');let a=el('span',r.message);n.append(a,el('small',date(r.ts)));return n;},'Nenhuma atividade.');}
+const events=$('events');const scroll=events.scrollTop;
+rows(events,d.events,r=>{let n=el('div',undefined,'event-row'+(r.kind==='warning'?' warning':''));n.append(el('time',date(r.ts)),el('span',r.message));return n;},'Nenhuma atividade.');events.scrollTop=scroll;}
 $('start').onclick=()=>action(async()=>{await api('start',{});await refresh();});$('pause').onclick=()=>action(async()=>{await api('pause',{});await refresh();});$('reset').onclick=()=>action(async()=>{if(confirm('Redefinir a posição da busca? O catálogo será preservado.')){await api('reset',{});await refresh();}});
 function btn(text,fn){const b=el('button',text);b.onclick=()=>action(fn);return b;}
+function mediaPreview(r){
+  const box=el('div',undefined,'media-symbol');
+  const placeholder=el('span',r.kind==='image'?'FOTO':'VÍDEO');box.append(placeholder);
+  if(r.preview_url && r.state!=='review' && r.state!=='unavailable'){
+    const img=el('img');img.alt='';img.loading='lazy';img.decoding='async';img.referrerPolicy='no-referrer';
+    img.onload=()=>{placeholder.hidden=true;img.classList.add('loaded');};
+    img.onerror=()=>{img.remove();placeholder.hidden=false;};
+    box.append(img);img.src=r.preview_url;
+  }
+  return box;
+}
 async function loadMedia(){let q=new URLSearchParams({view,page:String(page),q:$('search').value,kind:$('type-filter').value});const d=await api('media?'+q);mediaTotal=d.total;$('media-info').textContent=d.total+' resultado(s)';$('page-count').textContent='Página '+page+' de '+Math.max(1,Math.ceil(d.total/30));$('previous').disabled=page===1;$('next').disabled=page*30>=d.total;
 const grid=$('media-grid');grid.replaceChildren();if(!d.items.length)grid.append(el('div','Nenhuma mídia nesta visualização.','empty'));
-for(const r of d.items){const card=el('article',undefined,'media-card');card.append(el('div',r.kind==='image'?'FOTO':'VÍDEO','media-symbol'));const body=el('div',undefined,'media-body');body.append(el('h2',r.title),el('div',r.provider+' · '+(states[r.state]||r.state),'muted'));if(r.detail)body.append(el('p',r.detail));const a=el('div',undefined,'actions');if(r.url){const link=el('a','Abrir no provedor');link.href=r.url;link.target='_blank';link.rel='noopener noreferrer';body.append(link);}
+for(const r of d.items){const card=el('article',undefined,'media-card');card.append(mediaPreview(r));const body=el('div',undefined,'media-body');body.append(el('h2',r.title),el('div',r.provider+' · '+(states[r.state]||r.state),'muted'));if(r.detail)body.append(el('p',r.detail));const a=el('div',undefined,'actions');if(r.url){const link=el('a','Abrir no provedor');link.href=r.url;link.target='_blank';link.rel='noopener noreferrer';body.append(link);}
 if(r.state==='review')a.append(btn('Aprovar',async()=>{if(!confirm('Confirme que possui autorização para catalogar esta mídia.'))return;await api('review',{id:r.id,approve:true,authorized:true});await loadMedia();}),btn('Descartar',async()=>{await api('review',{id:r.id,approve:false});await loadMedia();}));
 else {if(r.state!=='unavailable')a.append(btn('Verificar',async()=>{const result=await api('validate',{id:r.id});notify(result.detail);await loadMedia();}));a.append(btn('Remover',async()=>{if(confirm('Remover do catálogo?')){await api('review',{id:r.id,approve:false});await loadMedia();}}));}
 body.append(a);card.append(body);grid.append(card);}}
 let searchTimer;$('search').oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>{page=1;action(loadMedia);},250);};$('type-filter').onchange=()=>{page=1;action(loadMedia);};$('previous').onclick=()=>{if(page>1){page--;action(loadMedia);}};$('next').onclick=()=>{if(page*30<mediaTotal){page++;action(loadMedia);}};
-$('add-open').onclick=()=>$('add-dialog').showModal();$('add-close').onclick=()=>$('add-dialog').close();$('add-form').onsubmit=e=>{e.preventDefault();action(async()=>{await api('add',{title:$('add-title').value,url:$('add-url').value,kind:$('add-kind').value,authorized:$('authorized').checked});$('add-form').reset();$('add-dialog').close();await loadMedia();notify('Mídia adicionada.');});};
+$('add-open').onclick=()=>$('add-dialog').showModal();$('add-close').onclick=()=>$('add-dialog').close();$('add-form').onsubmit=e=>{e.preventDefault();action(async()=>{await api('add',{title:$('add-title').value,url:$('add-url').value,thumbnail_url:$('add-thumbnail').value,kind:$('add-kind').value,authorized:$('authorized').checked});$('add-form').reset();$('add-dialog').close();await loadMedia();notify('Mídia adicionada.');});};
 const fields=[['interval','Intervalo entre consultas (s)',90,3600],['timeout','Timeout da API (s)',5,35],['pages','Páginas por domínio',1,25],['empty_pages','Páginas sem novidades',1,5],['guard_port','Porta local do Guard',1024,65535]];
 const validation=[['validation_timeout','Timeout de metadados (s)',5,30],['recheck_days','Prazo mínimo para reverificação (dias)',1,365],['retry_hours','Prazo mínimo após falha (horas)',1,168]];
 function numeric(parent,defs,cfg){parent.replaceChildren();for(const [key,label,min,max] of defs){let l=el('label',label);let i=el('input');i.type='number';i.min=min;i.max=max;i.required=true;i.id='cfg-'+key;i.value=cfg[key];l.append(i);parent.append(l);}}
